@@ -1,0 +1,172 @@
+From e656e2b77911a80faf88f9174a8d3239ce2baaed Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Thu, 19 Nov 2026 13:20:54 +0000
+Subject: [PATCH 4/6] vkpt: DLSS 5 on AMD - optional frame reuse
+ (pt_dlss5_amd_reuse)
+
+pt_dlss5_amd_reuse N >= 2 builds the runtime with
+nr::RuntimeConfig::reuse and runs the network every Nth frame; the
+frames between carry its last edit forward along the accumulated
+motion vectors (nr::Controls::reuse_every). pt_dlss5_amd_reuse_gate
+(default 40, the runtime's own, in pixels of a 1080p-wide frame) still
+runs the network on a frame that moved more than that. Changing
+pt_dlss5_amd_reuse rebuilds the runtime; 0 keeps it exactly the
+every-frame one. In the video menu as "DLSS 5 frame reuse".
+
+RX 7900 XTX, 5120x2160 at 50% + FSR, demo1: every 2nd frame with the
+default gate changes nothing (the demo always moves more than 40 px);
+with the gate open, 42.6 -> 54.5 FPS, alternating long and short frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ baseq2/q2rtx.menu               |  2 ++
+ src/refresh/vkpt/DLSSNR.c       | 15 ++++++++++++++-
+ src/refresh/vkpt/dlssnr_amd.cpp | 17 ++++++++++++++---
+ src/refresh/vkpt/dlssnr_amd.h   |  8 +++++---
+ 4 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/baseq2/q2rtx.menu b/baseq2/q2rtx.menu
+index 5933b081..603ecf7c 100644
+--- a/baseq2/q2rtx.menu
++++ b/baseq2/q2rtx.menu
+@@ -355,6 +355,8 @@ begin video_reconstruction
+     pairs --status "DLSS 5 neural rendering on AMD (DLSSNR-RDNA3). Runs on the tone-mapped frame before FSR and the HUD; costs ~13 ms at 2560x1080 on an RX 7900 XTX (pt_dlss5)" \
+         "DLSS 5 Neural Rendering (AMD)" pt_dlss5 off 0 on 1
+     ifneq pt_dlss5 0
++    pairs --status "run the network every Nth frame and carry its edit over the others along the motion vectors; a fast-moving picture runs it anyway. Faster, can ghost (pt_dlss5_amd_reuse)" \
++        "DLSS 5 frame reuse" pt_dlss5_amd_reuse off 0 "every 2nd" 2 "every 3rd" 3 "every 4th" 4
+         action "DLSS 5 settings..." pushmenu dlss5
+     endif
+     endif
+diff --git a/src/refresh/vkpt/DLSSNR.c b/src/refresh/vkpt/DLSSNR.c
+index 205d6462..992e13e2 100644
+--- a/src/refresh/vkpt/DLSSNR.c
++++ b/src/refresh/vkpt/DLSSNR.c
+@@ -914,6 +914,8 @@ void DLSS5Apply(VkCommandBuffer cmd, qboolean resetHistory)
+      resolve into DLSS_OUTPUT (strength, colour, compare as on NVIDIA), DLSS_OUTPUT -> frame
+    The copies are a few MB at the sizes this runs at; the network is milliseconds. */
+ static qboolean amdReported;
++static cvar_t* cvar_pt_dlss5_amd_reuse;
++static cvar_t* cvar_pt_dlss5_amd_reuse_gate;
+ 
+ qboolean DLSS5EnabledAMD(void)
+ {
+@@ -956,7 +958,16 @@ void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t
+     /* pt_dlss5_preset: 1 the full (310.8) network; 2 the fast one and 0 the DLL default are
+        both the 310.9.16 small model, as on NVIDIA. */
+     const int model = cvar_pt_dlss5_preset->integer == 1 ? 0 : 1;
+-    VkImage work = DLSSNRAMD_Image(cmd, &dev, Cvar_VariableString("basedir"), width, height, model);
++    /* pt_dlss5_amd_reuse N >= 2: the network every Nth frame, its edit carried over the others
++       along the motion vectors - unless the picture moved more than pt_dlss5_amd_reuse_gate
++       (pixels of a 1080p-wide frame), then it runs anyway. 0/1: every frame. */
++    if (!cvar_pt_dlss5_amd_reuse) {
++        cvar_pt_dlss5_amd_reuse = Cvar_Get("pt_dlss5_amd_reuse", "0", CVAR_ARCHIVE);
++        cvar_pt_dlss5_amd_reuse_gate = Cvar_Get("pt_dlss5_amd_reuse_gate", "40", CVAR_ARCHIVE);
++    }
++    const int reuse_every = cvar_pt_dlss5_amd_reuse->integer;
++    VkImage work = DLSSNRAMD_Image(cmd, &dev, Cvar_VariableString("basedir"), width, height, model,
++                                   reuse_every >= 2);
+     if (!work) {
+         if (!amdReported)
+             Com_WPrintf("DLSS 5 on AMD is off: %s\n", DLSSNRAMD_LastError());
+@@ -980,6 +991,8 @@ void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t
+         .local_tone = cvar_pt_dlss5_local_tone->value,
+         .style = cvar_pt_dlss5_style->integer,
+         .automatic_mask = cvar_pt_dlss5_automask->integer,
++        .reuse_every = reuse_every,
++        .reuse_gate = cvar_pt_dlss5_amd_reuse_gate->value,
+     };
+     /* PT_DLSS_MOTION: asvgf_taau.comp writes it on every TAA pass, at the TAA output's own
+        grid, in UV - the vectors DLSS5Apply hands NGX, scaled the same way. */
+diff --git a/src/refresh/vkpt/dlssnr_amd.cpp b/src/refresh/vkpt/dlssnr_amd.cpp
+index de1a084e..7493731d 100644
+--- a/src/refresh/vkpt/dlssnr_amd.cpp
++++ b/src/refresh/vkpt/dlssnr_amd.cpp
+@@ -16,6 +16,7 @@ struct State {
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     uint32_t width = 0, height = 0;
+     int model = -1;
++    int reuse = -1;
+     bool failed = false;   // for this width/height/model
+     std::string error;
+ };
+@@ -73,11 +74,13 @@ void make_image(uint32_t width, uint32_t height)
+ } // namespace
+ 
+ extern "C" VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_t* dev, const char* root,
+-                                   uint32_t width, uint32_t height, int model)
++                                   uint32_t width, uint32_t height, int model, int reuse)
+ {
+-    if (s.runtime && s.width == width && s.height == height && s.model == model)
++    reuse = reuse != 0;
++    const bool same = s.width == width && s.height == height && s.model == model && s.reuse == reuse;
++    if (s.runtime && same)
+         return s.image;
+-    if (s.failed && s.width == width && s.height == height && s.model == model)
++    if (s.failed && same)
+         return VK_NULL_HANDLE;
+ 
+     if (s.runtime || s.image)
+@@ -87,6 +90,7 @@ extern "C" VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_
+     s.width = width;
+     s.height = height;
+     s.model = model;
++    s.reuse = reuse;
+     s.failed = false;
+     s.error.clear();
+ 
+@@ -104,6 +108,9 @@ extern "C" VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_
+         config.height = height;
+         config.colour_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+         config.network = model;
++        // Able to carry the network's last edit over the frames it skips. Off, the runtime is
++        // exactly the every-frame one (its direct sampling/store paths stay on).
++        config.reuse = reuse != 0;
+ 
+         // The temporal path: the pre block's history features and the post block's blend of
+         // the reprojected previous answer, fed with the engine's own motion vectors. Its
+@@ -153,6 +160,10 @@ extern "C" int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t
+         controls.local_tone = c->local_tone;
+         controls.style = c->style;
+         controls.automatic_mask = c->automatic_mask != 0;
++        if (s.reuse) {
++            controls.reuse_every = c->reuse_every;
++            controls.reuse_gate = c->reuse_gate;
++        }
+ 
+         nr::EngineFrame engine;
+         engine.colour = frame;
+diff --git a/src/refresh/vkpt/dlssnr_amd.h b/src/refresh/vkpt/dlssnr_amd.h
+index 8768a8bc..ec3f4a79 100644
+--- a/src/refresh/vkpt/dlssnr_amd.h
++++ b/src/refresh/vkpt/dlssnr_amd.h
+@@ -31,6 +31,8 @@ typedef struct {
+     float local_tone;       /* nr::Controls::local_tone */
+     int   style;            /* nr::Controls::style */
+     int   automatic_mask;   /* nr::Controls::automatic_mask */
++    int   reuse_every;      /* nr::Controls::reuse_every: 0/1 every frame, N the network every Nth frame */
++    float reuse_gate;       /* nr::Controls::reuse_gate: motion (px of a 1080p-wide frame) that forces a run */
+ } dlssnr_amd_controls_t;
+ 
+ /* The engine's backward motion vectors for this frame (nr::EngineFrame::motion): the region
+@@ -47,14 +49,14 @@ typedef struct {
+     int      reset;
+ } dlssnr_amd_motion_t;
+ 
+-/* The runtime and its working image for width x height and the model, (re)made when either
+-   changes; the device must be idle for a remake, so this waits for it then. `root` is the folder
++/* The runtime and its working image for width x height, the model and `reuse` (built able to
++   skip the network on some frames, nr::RuntimeConfig::reuse), (re)made when any changes; the device must be idle for a remake, so this waits for it then. `root` is the folder
+    that holds dlssnr-amd/. A new image's move to GENERAL is recorded into cmd, so the caller can
+    copy into it right after. Returns the working image (in GENERAL from here on), or
+    VK_NULL_HANDLE on failure - DLSSNRAMD_LastError says why, and later calls with the same
+    size and model fail at once instead of retrying every frame. */
+ VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_t* dev, const char* root,
+-                        uint32_t width, uint32_t height, int model);
++                        uint32_t width, uint32_t height, int model, int reuse);
+ 
+ /* Records the network into cmd, in place on DLSSNRAMD_Image's image, with the temporal path fed
+    by the engine's motion vectors (nr::Runtime::record_engine). The caller has the image and the
+-- 
+2.56.1
+

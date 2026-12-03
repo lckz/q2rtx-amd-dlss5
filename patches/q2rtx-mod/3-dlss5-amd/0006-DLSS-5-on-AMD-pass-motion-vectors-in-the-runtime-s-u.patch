@@ -1,0 +1,109 @@
+From 0d2ab8c42221959d672735ed9259c6a2515b7874 Mon Sep 17 00:00:00 2001
+From: LockyZ <lockyz@localhost>
+Date: Thu, 19 Nov 2026 16:48:54 +0000
+Subject: [PATCH 6/6] DLSS 5 on AMD: pass motion vectors in the runtime's units
+
+nr::Runtime's motion scale maps engine units to uv (its own estimator
+passes 1.0); NGX's MVecScale is the render size. PT_DLSS_MOTION is
+already uv, so the render size made every vector ~2500x too long: the
+temporal history was reprojected off screen and the frame-reuse gate
+refused every skip (measured mean motion 75000 px per frame).
+
+demo1, 5120x2160 output, FSR + DLSS 5, RX 7900 XTX headless:
+  42% reuse 0   57.3 FPS  (1% low 47.5)
+  42% reuse 2   74.9 FPS  (1% low 48.1)   was no gain before
+  50% reuse 2   54.6 FPS  (was 42.4)
+
+Also: developer 1 prints the reuse counts every 300 frames
+(DLSSNRAMD_ReuseStats).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/refresh/vkpt/DLSSNR.c       | 18 +++++++++++++++---
+ src/refresh/vkpt/dlssnr_amd.cpp | 11 +++++++++++
+ src/refresh/vkpt/dlssnr_amd.h   |  4 ++++
+ 3 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/src/refresh/vkpt/DLSSNR.c b/src/refresh/vkpt/DLSSNR.c
+index 992e13e2..bf8f684f 100644
+--- a/src/refresh/vkpt/DLSSNR.c
++++ b/src/refresh/vkpt/DLSSNR.c
+@@ -995,7 +995,10 @@ void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t
+         .reuse_gate = cvar_pt_dlss5_amd_reuse_gate->value,
+     };
+     /* PT_DLSS_MOTION: asvgf_taau.comp writes it on every TAA pass, at the TAA output's own
+-       grid, in UV - the vectors DLSS5Apply hands NGX, scaled the same way. */
++       grid, in UV. The runtime's motion scale maps engine units TO uv (its estimator passes
++       1.0 for its own normalized flow), unlike NGX's MVecScale = render size: so 1.0 here.
++       With the render size the vectors were ~2500x too long - the history was reprojected
++       off screen and the reuse gate refused every skip. */
+     const dlssnr_amd_motion_t motion = {
+         .image = qvk.images[VKPT_IMG_PT_DLSS_MOTION],
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+@@ -1003,8 +1006,8 @@ void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t
+         .height = height,
+         .texture_width = IMG_WIDTH_TAA,
+         .texture_height = IMG_HEIGHT_TAA,
+-        .scale_x = (float)width,
+-        .scale_y = (float)height,
++        .scale_x = 1.0f,
++        .scale_y = 1.0f,
+         .reset = resetHistory ? 1 : 0,
+     };
+     static qboolean temporalReported;
+@@ -1013,6 +1016,15 @@ void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t
+         Com_Printf("DLSS 5 on AMD: temporal history in use (engine motion vectors, %ux%u)\n", width, height);
+         temporalReported = qtrue;
+     }
++    if (reuse_every >= 2 && Cvar_VariableInteger("developer")) {
++        static unsigned frames;
++        if (++frames % 300 == 0) {
++            unsigned ran, skipped, gated; float mean, peak;
++            DLSSNRAMD_ReuseStats(&ran, &skipped, &gated, &mean, &peak);
++            Com_Printf("DLSS 5 reuse: %u network, %u reused, %u refused by the gate; motion mean %.1f peak %.1f px\n",
++                       ran, skipped, gated, mean, peak);
++        }
++    }
+     if (!recorded) {
+         /* Nothing was written to `frame`: the copies so far only read it. */
+         const char* why = DLSSNRAMD_LastError();
+diff --git a/src/refresh/vkpt/dlssnr_amd.cpp b/src/refresh/vkpt/dlssnr_amd.cpp
+index 7493731d..96119ff8 100644
+--- a/src/refresh/vkpt/dlssnr_amd.cpp
++++ b/src/refresh/vkpt/dlssnr_amd.cpp
+@@ -191,6 +191,17 @@ extern "C" int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t
+     }
+ }
+ 
++extern "C" void DLSSNRAMD_ReuseStats(unsigned* ran, unsigned* skipped, unsigned* gated, float* mean, float* peak)
++{
++    static nr::Runtime::ReuseCounts last{};
++    *ran = *skipped = *gated = 0; *mean = *peak = 0.0f;
++    if (!s.runtime || !s.reuse) return;
++    const nr::Runtime::ReuseCounts n = s.runtime->reuse_counts();   // motion sums reset on read, counts do not
++    *ran = unsigned(n.ran - last.ran); *skipped = unsigned(n.skipped - last.skipped); *gated = unsigned(n.gated - last.gated);
++    *mean = n.motion_samples ? float(n.motion_sum / double(n.motion_samples)) : 0.0f; *peak = n.motion_peak;
++    last = n;
++}
++
+ extern "C" void DLSSNRAMD_Shutdown(void)
+ {
+     if (s.dev.device) release_all();
+diff --git a/src/refresh/vkpt/dlssnr_amd.h b/src/refresh/vkpt/dlssnr_amd.h
+index ec3f4a79..900a19d5 100644
+--- a/src/refresh/vkpt/dlssnr_amd.h
++++ b/src/refresh/vkpt/dlssnr_amd.h
+@@ -65,6 +65,10 @@ VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_t* dev, con
+ int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* controls, const dlssnr_amd_motion_t* motion);
+ 
+ /* Everything released. The device must be idle. */
++/* Frame reuse since the last call: network runs, skipped frames, skips refused by the motion gate,
++   and the mean / peak motion (pixels of a 1920-wide frame). All 0 when reuse is off. */
++void DLSSNRAMD_ReuseStats(unsigned* ran, unsigned* skipped, unsigned* gated, float* motion_mean, float* motion_peak);
++
+ void DLSSNRAMD_Shutdown(void);
+ 
+ const char* DLSSNRAMD_LastError(void);
+-- 
+2.56.1
+

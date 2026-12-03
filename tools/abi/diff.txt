@@ -1,0 +1,60 @@
+1c1
+< entity_state_t   sizeof                    96
+---
+> entity_state_t   sizeof                    84
+5,8c5,8
+< entity_state_t   renderfx                  72
+< entity_state_t   solid                     76
+< entity_state_t   sound                     80
+< entity_state_t   event                     84
+---
+> entity_state_t   renderfx                  68
+> entity_state_t   solid                     72
+> entity_state_t   sound                     76
+> entity_state_t   event                     80
+32,46c32,46
+< edict_t          client                    96
+< edict_t          inuse                    104
+< edict_t          linkcount                108
+< edict_t          area                     112
+< edict_t          num_clusters             128
+< edict_t          clusternums              132
+< edict_t          headnode                 196
+< edict_t          areanum                  200
+< edict_t          svflags                  208
+< edict_t          mins                     212
+< edict_t          absmin                   236
+< edict_t          size                     260
+< edict_t          solid                    272
+< edict_t          clipmask                 276
+< edict_t          owner                    280
+---
+> edict_t          client                    88
+> edict_t          inuse                     96
+> edict_t          linkcount                100
+> edict_t          area                     104
+> edict_t          num_clusters             120
+> edict_t          clusternums              124
+> edict_t          headnode                 188
+> edict_t          areanum                  192
+> edict_t          svflags                  200
+> edict_t          mins                     204
+> edict_t          absmin                   228
+> edict_t          size                     252
+> edict_t          solid                    264
+> edict_t          clipmask                 268
+> edict_t          owner                    272
+70,75c70,75
+< game_export_t    ServerCommand            128
+< game_export_t    edicts                   136
+< game_export_t    edict_size               144
+< game_export_t    num_edicts               148
+< game_export_t    max_edicts               152
+< game_export_t    sizeof                   160
+---
+> game_export_t    ServerCommand            120
+> game_export_t    edicts                   128
+> game_export_t    edict_size               136
+> game_export_t    num_edicts               140
+> game_export_t    max_edicts               144
+> game_export_t    sizeof                   152

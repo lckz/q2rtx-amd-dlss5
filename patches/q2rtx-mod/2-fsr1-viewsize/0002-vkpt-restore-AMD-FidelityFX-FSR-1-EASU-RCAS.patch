@@ -1,0 +1,414 @@
+From bf95856256a93059f4f3cacf6be1f3781100bb87 Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Thu, 19 Nov 2026 08:09:52 +0000
+Subject: [PATCH 2/2] vkpt: restore AMD FidelityFX FSR 1 (EASU + RCAS)
+
+FSR 1 was removed from the Vulkan renderer in 4530abb5. Bring back
+fsr.c, the FidelityFX headers and the fsr_easu/fsr_rcas shaders from
+4530abb5^ and re-wire them into the current pipeline:
+
+- images FSR_EASU_OUTPUT/FSR_RCAS_OUTPUT at bindings 72/73 (35/36 were
+  reused), display-sized, allocated only while FSR is on
+  (SCREEN_IMG_GROUP_FSR)
+- UBO constants, shader modules, profiler entries, init table, cvars
+  (flt_fsr_enable, flt_fsr_easu, flt_fsr_rcas, flt_fsr_sharpness)
+- with EASU on, TAA resolves at render resolution and EASU upscales;
+  RCAS-only forces TAAU as before
+- FSR now runs AFTER tone mapping (it needs perceptual input, as in
+  upstream Q2RTX); before the removal it ran before tone mapping
+- FSR yields to DLSS: vkpt_fsr_is_enabled() is false when DLSS runs
+- final blit: FSR outputs appended to final_blit_sources so film grain
+  and CRT still apply
+- video menu entries restored
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ baseq2/q2rtx.menu                          |  3 ++
+ cmake/compileShaders.cmake                 |  3 +-
+ src/CMakeLists.txt                         |  8 ++++-
+ src/refresh/vkpt/draw.c                    |  2 ++
+ src/refresh/vkpt/fsr.c                     |  7 +++-
+ src/refresh/vkpt/main.c                    | 40 +++++++++++++++++++---
+ src/refresh/vkpt/profiler.h                |  3 ++
+ src/refresh/vkpt/shader/final_blit_pc.glsl |  4 +++
+ src/refresh/vkpt/shader/global_textures.h  |  4 ++-
+ src/refresh/vkpt/shader/global_ubo.h       |  8 ++++-
+ src/refresh/vkpt/textures.c                | 11 +++++-
+ src/refresh/vkpt/vkpt.h                    | 17 +++++++++
+ 12 files changed, 100 insertions(+), 10 deletions(-)
+
+diff --git a/baseq2/q2rtx.menu b/baseq2/q2rtx.menu
+index 09a68e0f..e0b50c70 100644
+--- a/baseq2/q2rtx.menu
++++ b/baseq2/q2rtx.menu
+@@ -349,6 +349,9 @@ begin video_reconstruction
+     endif
+     endif
+     endif
++    blank
++    toggle --status "only when rendering below native: resolution scale < 100 or dynamic resolution (flt_fsr_enable)" "AMD FSR 1.0" flt_fsr_enable
++    range --status "lower is sharper (flt_fsr_sharpness)" "AMD FSR 1.0 sharpness" flt_fsr_sharpness 0 2 0.01
+     // shown only on DLSS's own output path (both renderers). The values and names are
+     // DLSS.c's dlss_debug_views table - keep them in step; gaps are removed views.
+     ifeq pt_dlss_available 1
+diff --git a/cmake/compileShaders.cmake b/cmake/compileShaders.cmake
+index 49b9a60b..ac4659e2 100644
+--- a/cmake/compileShaders.cmake
++++ b/cmake/compileShaders.cmake
+@@ -36,7 +36,8 @@ if(NOT CMAKE_VERSION VERSION_LESS 3.12)
+ endif()
+ file(GLOB SHADER_INCLUDE_FILES ${SHADER_GLOB_FLAGS}
+     ${CMAKE_SOURCE_DIR}/src/refresh/vkpt/shader/*.glsl
+-    ${CMAKE_SOURCE_DIR}/src/refresh/vkpt/shader/*.h)
++    ${CMAKE_SOURCE_DIR}/src/refresh/vkpt/shader/*.h
++    ${CMAKE_SOURCE_DIR}/src/refresh/vkpt/fsr/*.h)
+ list(APPEND SHADER_SOURCE_DEPENDENCIES ${SHADER_INCLUDE_FILES})
+ list(REMOVE_DUPLICATES SHADER_SOURCE_DEPENDENCIES)
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1d75ff26..bb323407 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -357,6 +357,7 @@ SET(HEADERS_D3D12
+ SET(SRC_VKPT
+ 	refresh/vkpt/asvgf.c
+ 	refresh/vkpt/bloom.c
++	refresh/vkpt/fsr.c
+ 	refresh/vkpt/motion_blur.c
+ 	refresh/vkpt/chromatic_aberration.c
+ 	refresh/vkpt/dlssg_hdr.c
+@@ -441,6 +442,10 @@ set(SRC_SHADERS
+ 	refresh/vkpt/shader/flow_occupancy.comp
+ 	refresh/vkpt/shader/flow_ambient.comp
+ 	refresh/vkpt/shader/bloom_composite.comp
++	refresh/vkpt/shader/fsr_easu_fp16.comp
++	refresh/vkpt/shader/fsr_easu_fp32.comp
++	refresh/vkpt/shader/fsr_rcas_fp16.comp
++	refresh/vkpt/shader/fsr_rcas_fp32.comp
+ 	refresh/vkpt/shader/bloom_blur.comp
+ 	refresh/vkpt/shader/bloom_downscale.comp
+ 	refresh/vkpt/shader/motion_blur.comp
+@@ -507,7 +512,8 @@ IF(IS_64_BIT)
+     endforeach()
+ 
+     foreach(s ${SRC_SHADERS})
+-        compile_shader(SOURCE_FILE ${s} OUTPUT_FILE_LIST shader_bytecode)
++        # -I fsr/ for the FidelityFX FSR 1 headers (ffx_a.h, ffx_fsr1.h)
++        compile_shader(SOURCE_FILE ${s} INCLUDES "-I${CMAKE_CURRENT_SOURCE_DIR}/refresh/vkpt/fsr" OUTPUT_FILE_LIST shader_bytecode)
+     endforeach()
+ 
+     add_custom_target(shaders DEPENDS ${shader_bytecode})
+diff --git a/src/refresh/vkpt/draw.c b/src/refresh/vkpt/draw.c
+index c771446b..b9080b1c 100644
+--- a/src/refresh/vkpt/draw.c
++++ b/src/refresh/vkpt/draw.c
+@@ -182,6 +182,8 @@ static const int final_blit_sources[] = {
+ 	VKPT_IMG_DLSS_FG_OUTPUT3,
+ 	VKPT_IMG_DLSS_FG_OUTPUT4,
+ 	VKPT_IMG_DLSS_FG_OUTPUT5,
++	VKPT_IMG_FSR_EASU_OUTPUT,
++	VKPT_IMG_FSR_RCAS_OUTPUT,
+ };
+ 
+ /* One per presented frame, generated frames included, so no two frames on
+diff --git a/src/refresh/vkpt/fsr.c b/src/refresh/vkpt/fsr.c
+index 604e572a..27ea5999 100644
+--- a/src/refresh/vkpt/fsr.c
++++ b/src/refresh/vkpt/fsr.c
+@@ -19,6 +19,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ */
+ 
+ #include "vkpt.h"
++#include "DLSS.h" // DLSSEnabled
+ 
+ /*
+ 	FidelityFX Super Resolution 1.0 ("FSR") implementation overview
+@@ -196,7 +197,11 @@ vkpt_fsr_destroy_pipelines()
+ 
+ bool vkpt_fsr_is_enabled()
+ {
+-	if (cvar_flt_fsr_enable->integer == 0)
++	if (!cvar_flt_fsr_enable || cvar_flt_fsr_enable->integer == 0)
++		return false;
++
++	// DLSS owns the upscale when it runs; FSR would otherwise replace its output
++	if (DLSSEnabled())
+ 		return false;
+ 
+ 	if ((cvar_flt_fsr_enable->integer == 1)
+diff --git a/src/refresh/vkpt/main.c b/src/refresh/vkpt/main.c
+index 80a9811d..90ffc163 100644
+--- a/src/refresh/vkpt/main.c
++++ b/src/refresh/vkpt/main.c
+@@ -268,6 +268,8 @@ VkptInit_t vkpt_initialization[] = {
+ 	{ "dlss5|",   vkpt_dlss5_create_pipelines,         vkpt_dlss5_destroy_pipelines,         VKPT_INIT_RELOAD_SHADER,      0 },
+ 	{ "tonemap",  vkpt_tone_mapping_initialize,        vkpt_tone_mapping_destroy,            VKPT_INIT_DEFAULT,            0 },
+ 	{ "tonemap|", vkpt_tone_mapping_create_pipelines,  vkpt_tone_mapping_destroy_pipelines,  VKPT_INIT_RELOAD_SHADER,      0 },
++	{ "fsr",      vkpt_fsr_initialize,                 vkpt_fsr_destroy,                     VKPT_INIT_DEFAULT,            0 },
++	{ "fsr|",     vkpt_fsr_create_pipelines,           vkpt_fsr_destroy_pipelines,           VKPT_INIT_RELOAD_SHADER,      0 },
+ 
+ 	{ "physicalSky", vkpt_physical_sky_initialize,         vkpt_physical_sky_destroy,            VKPT_INIT_DEFAULT,        0 },
+ 	{ "physicalSky|", vkpt_physical_sky_create_pipelines,  vkpt_physical_sky_destroy_pipelines,  VKPT_INIT_RELOAD_SHADER,  0 },
+@@ -5399,8 +5401,15 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
+ 		return;
+ 
+ 	int flt_taa = cvar_flt_taa->integer;
++	// FSR RCAS needs upscaled input; if EASU was disabled, force to TAAU
++	bool force_upscaling = vkpt_fsr_is_enabled() && vkpt_fsr_needs_upscale();
+ 	qboolean dlssEnabled = DLSSEnabled();
+ 
++	if (force_upscaling && !dlssEnabled)
++	{
++		flt_taa = AA_MODE_UPSCALE;
++	}
++
+ 	if (dlssEnabled) {
+ 		flt_taa = AA_MODE_OFF;
+ 	}
+@@ -5409,7 +5418,7 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
+ 	{
+ 		qvk.effective_aa_mode = AA_MODE_TAA;
+ 	}
+-	else if (flt_taa == AA_MODE_UPSCALE) // TAAU
++	else if (flt_taa == AA_MODE_UPSCALE) // TAAU or TAA+FSR
+ 	{
+ 		if (qvk.extent_render.width > qvk.extent_unscaled.width || qvk.extent_render.height > qvk.extent_unscaled.height)
+ 		{
+@@ -5418,7 +5427,9 @@ evaluate_taa_settings(const reference_mode_t* ref_mode)
+ 		else
+ 		{
+ 			qvk.effective_aa_mode = AA_MODE_UPSCALE;
+-			qvk.extent_taa_output = qvk.extent_unscaled;
++			// with FSR EASU the TAA output stays at render resolution and EASU upscales it
++			if (!vkpt_fsr_is_enabled() || force_upscaling)
++				qvk.extent_taa_output = qvk.extent_unscaled;
+ 		}
+ 	}
+ }
+@@ -6204,7 +6215,7 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
+ 			ubo->pt_ndf_trim = 1.f;
+ 		}
+ 	}
+-	else if (qvk.effective_aa_mode == AA_MODE_UPSCALE || qvk.effective_aa_mode == AA_MODE_DLSS)
++	else if (vkpt_fsr_is_enabled() || qvk.effective_aa_mode == AA_MODE_UPSCALE || qvk.effective_aa_mode == AA_MODE_DLSS)
+ 	{
+ 		// adjust texture LOD bias to the resolution scale, i.e. use negative bias if scale is < 100
+ 		float resolution_scale = (drs_effective_scale != 0) ? (float)drs_effective_scale : (float)scr_viewsize->integer;
+@@ -6313,6 +6324,12 @@ prepare_ubo(refdef_t *fd, mleaf_t* viewleaf, const reference_mode_t* ref_mode, c
+ 		ubo->sub_pixel_jitter[1] = 0.f;
+ 	}
+ 
++	// Set up constants for FSR
++	if (vkpt_fsr_is_enabled())
++	{
++		vkpt_fsr_update_ubo(ubo);
++	}
++
+ 	// also on without a world: the player setup menu's bounce card is a viewer model
+ 	ubo->first_person_model = CL_PlayerModel() == CL_PLAYER_MODEL_FIRST_PERSON || !render_world;
+ 
+@@ -7532,6 +7549,16 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
+ 				vkpt_tone_mapping_record_cmd_buffer(post_cmd_buf, frame_time <= 0.f ? frame_wallclock_time : frame_time, DLSSEnabled());
+ 			}
+ 			END_PERF_MARKER(post_cmd_buf, PROFILER_TONE_MAPPING);
++
++			/* FSR 1 (EASU upscale + RCAS sharpen) on the tone-mapped TAA output.
++			   Before 4530abb5 this ran before tone mapping; FSR is specified on
++			   perceptual (tone-mapped) input, as in upstream Q2RTX. Skipped in menu
++			   mode, where the image is blurred anyway. vkpt_fsr_is_enabled() is
++			   false whenever DLSS is on. */
++			if (vkpt_fsr_is_enabled() && !qvk.frame_menu_mode)
++			{
++				vkpt_fsr_do(post_cmd_buf);
++			}
+ 		}
+ 
+ 		
+@@ -8373,7 +8400,11 @@ R_EndFrame_RTX(void)
+ 
+ 	if (frame_ready)
+ 	{
+-		if (qvk.effective_aa_mode == AA_MODE_UPSCALE)
++		if (vkpt_fsr_is_enabled() && !qvk.frame_menu_mode)
++		{
++			vkpt_fsr_final_blit(cmd_buf);
++		}
++		else if (qvk.effective_aa_mode == AA_MODE_UPSCALE)
+ 		{
+ 			vkpt_final_blit_simple(cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT], qvk.extent_taa_output);
+ 		}
+@@ -9683,6 +9714,7 @@ vkpt_init_frontend(void)
+ 
+ 	drs_init();
+ 	vkpt_pt_init_cvars();
++	vkpt_fsr_init_cvars();
+ 	vkpt_motion_blur_init_cvars();
+ 	vkpt_chromatic_aberration_init_cvars();
+ 	vkpt_film_grain_init_cvars();
+diff --git a/src/refresh/vkpt/profiler.h b/src/refresh/vkpt/profiler.h
+index 14ae7477..bf843f19 100644
+--- a/src/refresh/vkpt/profiler.h
++++ b/src/refresh/vkpt/profiler.h
+@@ -39,6 +39,9 @@ averages, draws the table and answers profiler_dump for both.
+ 	PROFILER_DO(PROFILER_MOTION_BLUR,                1) \
+ 	PROFILER_DO(PROFILER_CHROMATIC_ABERRATION,       1) \
+ 	PROFILER_DO(PROFILER_TONE_MAPPING,               1) \
++	PROFILER_DO(PROFILER_FSR,                        1) \
++	PROFILER_DO(PROFILER_FSR_EASU,                   2) \
++	PROFILER_DO(PROFILER_FSR_RCAS,                   2) \
+ 	PROFILER_DO(PROFILER_DLSS,                       1) \
+ 	PROFILER_DO(PROFILER_UPDATE_ENVIRONMENT,         1) \
+ 	PROFILER_DO(PROFILER_GOD_RAYS,                   1) \
+diff --git a/src/refresh/vkpt/shader/final_blit_pc.glsl b/src/refresh/vkpt/shader/final_blit_pc.glsl
+index 96f636f2..2d208519 100644
+--- a/src/refresh/vkpt/shader/final_blit_pc.glsl
++++ b/src/refresh/vkpt/shader/final_blit_pc.glsl
+@@ -86,6 +86,8 @@ final_blit_fetch(ivec2 p)
+ 	case 4:  return texelFetch(TEX_DLSS_FG_OUTPUT3, p, 0).rgb;
+ 	case 5:  return texelFetch(TEX_DLSS_FG_OUTPUT4, p, 0).rgb;
+ 	case 6:  return texelFetch(TEX_DLSS_FG_OUTPUT5, p, 0).rgb;
++	case 7:  return texelFetch(TEX_FSR_EASU_OUTPUT, p, 0).rgb;
++	case 8:  return texelFetch(TEX_FSR_RCAS_OUTPUT, p, 0).rgb;
+ 	}
+ 	return vec3(0);
+ }
+@@ -109,6 +111,8 @@ final_blit_sample(vec2 pos_px)
+ 	case 4:  return FINAL_BLIT_BILINEAR(TEX_DLSS_FG_OUTPUT3);
+ 	case 5:  return FINAL_BLIT_BILINEAR(TEX_DLSS_FG_OUTPUT4);
+ 	case 6:  return FINAL_BLIT_BILINEAR(TEX_DLSS_FG_OUTPUT5);
++	case 7:  return FINAL_BLIT_BILINEAR(TEX_FSR_EASU_OUTPUT);
++	case 8:  return FINAL_BLIT_BILINEAR(TEX_FSR_RCAS_OUTPUT);
+ 	}
+ 	return vec3(0);
+ }
+diff --git a/src/refresh/vkpt/shader/global_textures.h b/src/refresh/vkpt/shader/global_textures.h
+index a55e2ce0..e6cfd079 100644
+--- a/src/refresh/vkpt/shader/global_textures.h
++++ b/src/refresh/vkpt/shader/global_textures.h
+@@ -117,6 +117,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 	IMG_DO(DLSS5_MASK,                69, R8G8B8A8_UNORM,      rgba8,   IMG_WIDTH_TAA,       IMG_HEIGHT_TAA ) \
+ 	IMG_DO(DLSS_PARTICLE_LAYER,       70, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_TAA,       IMG_HEIGHT_TAA ) \
+ 	IMG_DO(DLSS_PARTICLE_MOTION,      71, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_TAA,       IMG_HEIGHT_TAA ) \
++	IMG_DO(FSR_EASU_OUTPUT,           72, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_UNSCALED,  IMG_HEIGHT_UNSCALED) \
++	IMG_DO(FSR_RCAS_OUTPUT,           73, R16G16B16A16_SFLOAT, rgba16f, IMG_WIDTH_UNSCALED,  IMG_HEIGHT_UNSCALED) \
+ 
+ 
+ /* PT_PRIMARY_DIST: THE DISTANCE TO THE FIRST HIT, KEPT WHERE reflect_refract CANNOT
+@@ -175,7 +177,7 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+    behind smoke. The motion image holds the dominant effect's motion in .xy with .z = 1, or 0
+    where primary_rays had none to give, which the combine pass in checkerboard_interleave.comp
+    fills with the surface's motion. */
+-#define NUM_IMAGES_BASE     72
++#define NUM_IMAGES_BASE     74
+ 
+ #define LIST_IMAGES_A_B \
+ 	IMG_DO(PT_VISBUF_PRIM_A,          NUM_IMAGES_BASE + 0,  R32G32_UINT,         rg32ui,  IMG_WIDTH_MGPU,      IMG_HEIGHT     ) \
+diff --git a/src/refresh/vkpt/shader/global_ubo.h b/src/refresh/vkpt/shader/global_ubo.h
+index 89900d14..31c53ea9 100644
+--- a/src/refresh/vkpt/shader/global_ubo.h
++++ b/src/refresh/vkpt/shader/global_ubo.h
+@@ -278,7 +278,8 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 	UBO_CVAR_DO(pt_water_warp_fade, 6.0) /* how fast the warp eases in and out as you break the surface, in 1/seconds. Snapping it on would move every pixel sample position in one frame and discard the whole screen history; 0 snaps anyway. */ \
+ 	UBO_CVAR_DO(pt_water_warp_zoom, 0) /* amplitude of the slow breathing zoom - the FOV-wobble half of the original effect - as a fraction of the screen. Off by default. */ \
+ 	UBO_CVAR_DO(pt_water_warp_zoom_speed, 0.2) /* breathing zoom rate, in Hz */ \
+-	UBO_CVAR_DO(pt_fog_const_density, 0.25) /* The constant density pt_fog_const_src 17 uses. A cvar rather than a literal so the MAGNITUDE can be swept without a rebuild, which matters because stage 17 is a saturation control and is worthless unless its brightness matches the real fog. Procedure: run an arm through fogtmp/auto, read the FIRST shot mean luma out of the score, and compare against a healthy control frame (0.130 on xswamp). A fully collapsed frame sits at 0.070 with no fog at all, so the fog contributes (luma - 0.070). The first attempt hard-coded 0.25 from exactly that arithmetic and landed at 0.263 instead of 0.130 - the model was 2x out, because density drives the extinction the integrate pass accumulates as well as the in-scatter. Sweep it, do not predict it. APPENDED AT THE END - see the alignment note at the top. */ \ \
++	UBO_CVAR_DO(pt_fog_const_density, 0.25) /* The constant density pt_fog_const_src 17 uses. A cvar rather than a literal so the MAGNITUDE can be swept without a rebuild, which matters because stage 17 is a saturation control and is worthless unless its brightness matches the real fog. Procedure: run an arm through fogtmp/auto, read the FIRST shot mean luma out of the score, and compare against a healthy control frame (0.130 on xswamp). A fully collapsed frame sits at 0.070 with no fog at all, so the fog contributes (luma - 0.070). The first attempt hard-coded 0.25 from exactly that arithmetic and landed at 0.263 instead of 0.130 - the model was 2x out, because density drives the extinction the integrate pass accumulates as well as the in-scatter. Sweep it, do not predict it. APPENDED AT THE END - see the alignment note at the top. */ \
++ \
+ 	UBO_CVAR_DO(pt_fog_hoist_sky, 0.0) /* HOIST TEST for the control-flow fault. 1 = ALSO call fog_sky_inscatter from main's z-loop, OUTSIDE the density gate and outside the fog_lights / fog_mode nest, with its result discarded. This exists to settle whether the same function runs when it is called unconditionally and fails when it is called inside that nest. Debug view 39 reads the two separately: green is "the hoisted call ran", blue is "the nested call ran". Green at 100% with blue at ~5% is proof that the branch structure is the fault rather than anything in the fog, and reduces the repro to four lines. Costs a second sky evaluation per cell while on, so it is a diagnostic and not a setting. APPENDED AT THE END - see the alignment note at the top. */ \
+ 	/* SCREEN BLENDING WHILE SUBMERGED. tm_blend_enable switches the full-screen blend on and off globally, and tm_blend_scale_center/border ramp it from the middle of the screen out to the edges. All of it applies to EVERY blend the game sends - the damage flash, a powerup and the liquid tint alike - and there is no way to treat the liquid tint differently, which is what these two add. The tint is on CONTINUOUSLY while you swim, so the border ramp stops reading as a flash at the edge of vision and becomes a permanent dark ring. NOTE that the game sums the liquid tint and any damage flash into ONE blend colour before the renderer ever sees it, so a hit taken underwater is treated as underwater. APPENDED AT THE END - see the alignment note at the top. */ \
+ 	UBO_CVAR_DO(tm_blend_water_enable, 1) /* tm_blend_enable, but scoped to when the eye is in water, slime or lava. 0 drops the full-screen blend while submerged and leaves it alone everywhere else. */ \
+@@ -535,6 +536,11 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 	GLOBAL_UBO_VAR_LIST_DO(int,             prev_taa_output_width) \
+ 	GLOBAL_UBO_VAR_LIST_DO(int,             prev_taa_output_height) \
+ 	\
++	GLOBAL_UBO_VAR_LIST_DO(uvec4,           easu_const0) \
++	GLOBAL_UBO_VAR_LIST_DO(uvec4,           easu_const1) \
++	GLOBAL_UBO_VAR_LIST_DO(uvec4,           easu_const2) \
++	GLOBAL_UBO_VAR_LIST_DO(uvec4,           easu_const3) \
++	GLOBAL_UBO_VAR_LIST_DO(uvec4,           rcas_const0) \
+ 	GLOBAL_UBO_VAR_LIST_DO(vec2,            sub_pixel_jitter) \
+ 	GLOBAL_UBO_VAR_LIST_DO(float,           prev_adapted_luminance) \
+ 	GLOBAL_UBO_VAR_LIST_DO(float,           tonemap_hdr_clamp_strength) \
+diff --git a/src/refresh/vkpt/textures.c b/src/refresh/vkpt/textures.c
+index 6f40b753..54f13d51 100644
+--- a/src/refresh/vkpt/textures.c
++++ b/src/refresh/vkpt/textures.c
+@@ -2418,6 +2418,9 @@ uint32_t vkpt_screen_image_profile(void)
+ 	if (cvar_flt_enable && cvar_flt_enable->integer != 0 && !DLSSBypassDenoiser())
+ 		profile |= SCREEN_IMG_GROUP_ASVGF_FILTER;
+ 
++	if (vkpt_fsr_is_enabled())
++		profile |= SCREEN_IMG_GROUP_FSR;
++
+ 	if (cvar_pt_accumulation_rendering && cvar_pt_accumulation_rendering->integer > 0)
+ 		profile |= SCREEN_IMG_GROUP_ACCUM;
+ 
+@@ -2475,6 +2478,11 @@ static bool image_is_active(int index, uint32_t profile)
+ 	case VKPT_IMG_ASVGF_GRAD_SMPL_POS_B:
+ 		return (profile & SCREEN_IMG_GROUP_ASVGF_FILTER) != 0;
+ 
++	/* Only fsr_easu / fsr_rcas write or read these. */
++	case VKPT_IMG_FSR_EASU_OUTPUT:
++	case VKPT_IMG_FSR_RCAS_OUTPUT:
++		return (profile & SCREEN_IMG_GROUP_FSR) != 0;
++
+ 	/* Only asvgf_taau.comp's temporal_blend_factor > 0 branch, i.e. photo mode. */
+ 	case VKPT_IMG_HQ_COLOR_INTERLEAVED:
+ 		return (profile & SCREEN_IMG_GROUP_ACCUM) != 0;
+@@ -2656,9 +2664,10 @@ LIST_IMAGES_A_B
+ 	if (skipped_count > 0)
+ 	{
+ 		Con_SkipNotify(true);
+-		Com_Printf("Screen-space images: %d not allocated (%.2f MB saved) -%s%s\n",
++		Com_Printf("Screen-space images: %d not allocated (%.2f MB saved) -%s%s%s\n",
+ 		           skipped_count, (float)skipped_size / megabyte,
+ 		           (image_profile & SCREEN_IMG_GROUP_ASVGF_FILTER) ? "" : " A-SVGF",
++		           (image_profile & SCREEN_IMG_GROUP_FSR) ? "" : " FSR",
+ 		           (image_profile & SCREEN_IMG_GROUP_ACCUM) ? "" : " photo-mode");
+ 		Con_SkipNotify(false);
+ 	}
+diff --git a/src/refresh/vkpt/vkpt.h b/src/refresh/vkpt/vkpt.h
+index 2a675ad5..83f67c15 100644
+--- a/src/refresh/vkpt/vkpt.h
++++ b/src/refresh/vkpt/vkpt.h
+@@ -111,6 +111,10 @@ with this program; if not, write to the Free Software Foundation, Inc.,
+ 	SHADER_MODULE_DO(QVK_MOD_SKY_EXPOSURE_BAKE_COMP)                 \
+ 	SHADER_MODULE_DO(QVK_MOD_SHADOW_MAP_VERT)                        \
+ 	SHADER_MODULE_DO(QVK_MOD_COMPOSITING_COMP)                       \
++	SHADER_MODULE_DO(QVK_MOD_FSR_EASU_FP16_COMP)                     \
++	SHADER_MODULE_DO(QVK_MOD_FSR_EASU_FP32_COMP)                     \
++	SHADER_MODULE_DO(QVK_MOD_FSR_RCAS_FP16_COMP)                     \
++	SHADER_MODULE_DO(QVK_MOD_FSR_RCAS_FP32_COMP)                     \
+ 	SHADER_MODULE_DO(QVK_MOD_NORMALIZE_NORMAL_MAP_COMP)              \
+ 	SHADER_MODULE_DO(QVK_MOD_SHARC_RESOLVE_COMP)                     \
+ 	SHADER_MODULE_DO(QVK_MOD_SOUND_TRACE_COMP)                       \
+@@ -1182,6 +1186,18 @@ VkResult vkpt_interleave(VkCommandBuffer cmd_buf);
+ VkResult vkpt_taa(VkCommandBuffer cmd_buf);
+ VkResult vkpt_asvgf_gradient_reproject(VkCommandBuffer cmd_buf);
+ 
++// AMD FidelityFX Super Resolution 1.0 (fsr.c). Restored after its removal in 4530abb5.
++void vkpt_fsr_init_cvars(void);
++VkResult vkpt_fsr_initialize(void);
++VkResult vkpt_fsr_destroy(void);
++VkResult vkpt_fsr_create_pipelines(void);
++VkResult vkpt_fsr_destroy_pipelines(void);
++bool vkpt_fsr_is_enabled(void);
++bool vkpt_fsr_needs_upscale(void);
++void vkpt_fsr_update_ubo(QVKUniformBuffer_t *ubo);
++VkResult vkpt_fsr_do(VkCommandBuffer cmd_buf);
++VkResult vkpt_fsr_final_blit(VkCommandBuffer cmd_buf);
++
+ /* WHICH SCREEN IMAGES ARE WORTH ALLOCATING THIS SESSION.
+ 
+    Every image in LIST_IMAGES used to be allocated at full size whether or not
+@@ -1194,6 +1210,7 @@ VkResult vkpt_asvgf_gradient_reproject(VkCommandBuffer cmd_buf);
+    ones whose passes are skipped wholesale, and the profile is compared each frame in
+    R_RenderFrame_RTX so that turning a subsystem back on rebuilds the images. */
+ #define SCREEN_IMG_GROUP_ASVGF_FILTER  (1u << 0)
++#define SCREEN_IMG_GROUP_FSR           (1u << 1)
+ #define SCREEN_IMG_GROUP_ACCUM         (1u << 2)
+ uint32_t vkpt_screen_image_profile(void);
+ // image_is_active, for the D3D12 renderer's G-buffer (textures.c)
+-- 
+2.56.1
+

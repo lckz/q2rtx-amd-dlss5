@@ -1,0 +1,142 @@
+From d0e94a8fef599c8916b9179fb8fc660574f79673 Mon Sep 17 00:00:00 2001
+From: LockyZ <lockyz@localhost>
+Date: Thu, 19 Nov 2026 16:07:14 +0000
+Subject: [PATCH] Linux build for Quake II RTX Overdrive
+
+- Q2RTX Overdrive's game ABI (tools/abi/patch_tng_for_q2rtx.py):
+  entity_state_t oldEffects/scale/alpha, game_export_t GetWaterLevel;
+  75 shared fields checked identical against the engine's headers
+- Makefile: the single-player sources the Visual Studio project builds
+  and the Makefile never got (g_ai, g_monster, g_turret, m_*.c,
+  p_trail) - without them the library failed to load
+  (undefined symbol SP_misc_insane); link libm
+- <limits.h> for INT_MAX (newer gcc)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ source/Makefile   |  7 ++++++-
+ source/g_local.h  |  1 +
+ source/g_main.c   | 14 ++++++++++++++
+ source/g_misc.c   |  1 +
+ source/game.h     |  2 ++
+ source/q_shared.h |  3 +++
+ 6 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/source/Makefile b/source/Makefile
+index 5752604..168b69f 100644
+--- a/source/Makefile
++++ b/source/Makefile
+@@ -60,7 +60,7 @@ CFLAGS+=-m32
+ endif
+ 
+ DO_CC=$(CC) $(CFLAGS) $(SHLIBCFLAGS) -o $@ -c $<
+-DO_LINK=$(CC) $(CFLAGS) $(SHLIBLDFLAGS) -o $@ $(GAME_OBJS) $(SHLIBLIBS)
++DO_LINK=$(CC) $(CFLAGS) $(SHLIBLDFLAGS) -o $@ $(GAME_OBJS) $(SHLIBLIBS) -lm
+ 
+ SHLIBEXT?=so
+ SHLIBLDFLAGS?=-shared
+@@ -94,6 +94,11 @@ GAME_OBJS = \
+ 	g_combat.o g_func.o g_items.o g_main.o g_misc.o \
+ 	g_phys.o g_save.o g_spawn.o g_svcmds.o g_target.o g_trigger.o \
+ 	g_utils.o g_weapon.o \
++	g_ai.o g_monster.o g_turret.o m_move.o m_flash.o p_trail.o \
++	m_berserk.o m_boss2.o m_boss3.o m_boss31.o m_boss32.o m_brain.o m_chick.o \
++	m_flipper.o m_float.o m_flyer.o m_gladiator.o m_gunner.o m_hover.o \
++	m_infantry.o m_insane.o m_medic.o m_mutant.o m_parasite.o m_soldier.o \
++	m_supertank.o m_tank.o \
+ 	p_client.o p_hud.o p_view.o p_weapon.o q_shared.o \
+ 	tng_stats.o tng_flashlight.o tng_irc.o tng_ini.o tng_balancer.o \
+ 	g_grapple.o a_dom.o tng_jump.o
+diff --git a/source/g_local.h b/source/g_local.h
+index 6138526..e60abe3 100644
+--- a/source/g_local.h
++++ b/source/g_local.h
+@@ -263,6 +263,7 @@
+ 
+ #include <ctype.h>
+ 
++#include <limits.h>  // INT_MAX: newer gcc no longer pulls it in through other headers
+ #include "q_shared.h"
+ 
+ // define GAME_INCLUDE so that game.h does not define the
+diff --git a/source/g_main.c b/source/g_main.c
+index 0621a71..a1e2fb8 100644
+--- a/source/g_main.c
++++ b/source/g_main.c
+@@ -511,6 +511,19 @@ void ShutdownGame (void)
+   and global variables
+   =================
+ */
++/* Q2RTX Overdrive ABI: game_export_t's GetWaterLevel, the first in-use player's water level
++   (0-3), as the engine's own baseq2 GetPlayerWaterLevel. */
++static int Q2RTX_GetWaterLevel(void)
++{
++	int i;
++	for (i = 0; i < game.maxclients; i++) {
++		edict_t *ent = g_edicts + 1 + i;
++		if (ent->inuse && ent->client)
++			return ent->waterlevel;
++	}
++	return 0;
++}
++
+ game_export_t *GetGameAPI (game_import_t * import)
+ {
+ 	gi = *import;
+@@ -535,6 +548,7 @@ game_export_t *GetGameAPI (game_import_t * import)
+ 	globals.RunFrame = G_RunFrame;
+ 
+ 	globals.ServerCommand = ServerCommand;
++	globals.GetWaterLevel = Q2RTX_GetWaterLevel;
+ 
+ 	globals.edict_size = sizeof (edict_t);
+ 
+diff --git a/source/g_misc.c b/source/g_misc.c
+index f53df29..1f71946 100644
+--- a/source/g_misc.c
++++ b/source/g_misc.c
+@@ -28,6 +28,7 @@
+ //
+ //-----------------------------------------------------------------------------
+ 
++#include <limits.h> // INT_MAX (newer gcc: no longer pulled in by other headers)
+ #include "g_local.h"
+ #include "cgf_sfx_glass.h"
+ #include <time.h>
+diff --git a/source/game.h b/source/game.h
+index 15b46e0..153f9e9 100644
+--- a/source/game.h
++++ b/source/game.h
+@@ -224,6 +224,8 @@ typedef struct
+   // server console.
+   // The game can issue gi.argc() / gi.argv() commands to get the rest
+   // of the parameters
++  // Q2RTX Overdrive ABI: the first player's water level
++  int (*GetWaterLevel)(void);
+   void (*ServerCommand) (void);
+ 
+   //
+diff --git a/source/q_shared.h b/source/q_shared.h
+index 75cabfb..d5a897f 100644
+--- a/source/q_shared.h
++++ b/source/q_shared.h
+@@ -1381,6 +1381,7 @@ typedef struct entity_state_s
+   int skinnum;
+   // FROM 3.20 -FB
+   unsigned int effects;
++  unsigned int oldEffects;	// Q2RTX Overdrive ABI: engine-side field, left 0
+   // ^^^
+   int renderfx;
+   int solid;			// for client side prediction, 8*(bits 0-4) is x/y radius
+@@ -1390,6 +1391,8 @@ typedef struct entity_state_s
+   int sound;			// for looping sounds, to guarantee shutoff
+ 
+   int event;			// impulse events -- muzzle flashes, footsteps, etc
++  float scale;			// Q2RTX Overdrive ABI: 0 = unscaled
++  float alpha;			// Q2RTX Overdrive ABI: 0 = opaque
+   // events only go out for a single frame, they
+   // are automatically cleared each frame
+ 
+-- 
+2.56.1
+

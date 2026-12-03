@@ -1,0 +1,20 @@
+# Allow-list: everything is ignored unless listed below.
+# NEVER add nvidia-dlss5/ (NVIDIA's DLL + weights), DLSS/ (SDK), game data or the cloned repos.
+/*
+!/.gitignore
+!/README.md
+!/*.sh
+!/mh_summary.py
+!/patches/
+!/tools/
+!/docs/
+# never, even if someone adds them under an allowed folder
+*.dll
+*.bin
+*.pak
+*.pkz
+*.so
+nvngx_*
+tools/abi/engine_abi
+tools/abi/game_abi
+tools/abi/spaq_abi

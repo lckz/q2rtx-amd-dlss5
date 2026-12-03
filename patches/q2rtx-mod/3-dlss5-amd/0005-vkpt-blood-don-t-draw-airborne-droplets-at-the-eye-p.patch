@@ -1,0 +1,78 @@
+From 0c5ac5252ffded4facdf66cfa23c87264cdacca9 Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Thu, 19 Nov 2026 14:12:00 +0000
+Subject: [PATCH 5/6] vkpt/blood: don't draw airborne droplets at the eye
+ (pt_blood_near_cull)
+
+A hit on the player spawns its blood at the player, so its droplets start
+a few units from the camera, where a droplet is a sphere a fifth of the
+screen wide - true to scale and nothing like what an eye sees. Airborne
+droplets (flatten 1) nearer the camera than pt_blood_near_cull (default
+48 world units, 0 = off) are left out of the frame in
+vkpt_blood_prepare; landed blood (splats, runs, pools) is kept at any
+distance, and a droplet that flies out of the radius reappears. Only
+what is drawn changes, not the simulation.
+
+Checked on demo1 at 30 FPS capped (matched frames): the eye-level burst
+is gone, mid-distance splatter is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/refresh/vkpt/blood.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/refresh/vkpt/blood.c b/src/refresh/vkpt/blood.c
+index cb31618e..6d05e229 100644
+--- a/src/refresh/vkpt/blood.c
++++ b/src/refresh/vkpt/blood.c
+@@ -760,6 +760,7 @@ static BloodMove move_list[MAX_BLOOD_SPHERES];     // vkpt_blood_prepare's, to t
+ static cvar_t* cvar_pt_blood_tess = NULL;
+ static cvar_t* cvar_pt_blood_stats = NULL;
+ static cvar_t* cvar_pt_blood_lod_near = NULL;
++static cvar_t* cvar_pt_blood_near_cull = NULL;
+ static cvar_t* cvar_pt_blood_lod_far = NULL;
+ static cvar_t* cvar_pt_blood_lod_air = NULL;
+ static cvar_t* cvar_pt_blood_puddle_sink = NULL;
+@@ -1333,6 +1334,9 @@ VkResult vkpt_blood_initialize(void)
+ 	// _far it drops two levels; between them, one. Set _near very large to
+ 	// disable the LOD and tessellate everything at full rate.
+ 	cvar_pt_blood_lod_near = Cvar_Get("pt_blood_lod_near", "160", CVAR_ARCHIVE);
++	// Airborne droplets nearer the camera than this (world units) are not drawn; 0 draws them all.
++	// See vkpt_blood_prepare.
++	cvar_pt_blood_near_cull = Cvar_Get("pt_blood_near_cull", "48", CVAR_ARCHIVE);
+ 	cvar_pt_blood_lod_far = Cvar_Get("pt_blood_lod_far", "500", CVAR_ARCHIVE);
+ 
+ 	// Tessellation levels to drop for a droplet still in FLIGHT. 0 restores the
+@@ -3171,6 +3175,29 @@ void vkpt_blood_prepare(
+ 
+ 	num_spheres = min(num_spheres, MAX_BLOOD_SPHERES);
+ 
++	/* NOT AT THE EYE (pt_blood_near_cull). A hit on the player spawns its blood at the
++	   player, so its droplets start a few units from the camera - and a droplet there is a
++	   sphere a fifth of the screen wide: true to scale, and nothing like what an eye sees
++	   (no eye focuses that close). Airborne droplets (flatten 1) inside the radius are left
++	   out of this frame; blood that has landed (flatten < 1: splats, runs, pools) is kept at
++	   any distance, and a droplet that flies out of the radius reappears. */
++	if (cvar_pt_blood_near_cull->value > 0.f && num_spheres > 0)
++	{
++		static blood_sphere_t kept[MAX_BLOOD_SPHERES];
++		const float cull_sq = cvar_pt_blood_near_cull->value * cvar_pt_blood_near_cull->value;
++		int n = 0;
++		for (int i = 0; i < num_spheres; i++)
++		{
++			vec3_t d;
++			VectorSubtract(spheres[i].origin, cam_pos, d);
++			if (spheres[i].flatten >= 0.999f && DotProduct(d, d) < cull_sq)
++				continue;
++			kept[n++] = spheres[i];
++		}
++		spheres = kept;
++		num_spheres = n;
++	}
++
+ 	{
+ 		cvar_t* sz = Cvar_Get("cl_blood_splat_size", "1.5", CVAR_ARCHIVE);
+ 		global_blood_splat_size = sz->value;
+-- 
+2.56.1
+

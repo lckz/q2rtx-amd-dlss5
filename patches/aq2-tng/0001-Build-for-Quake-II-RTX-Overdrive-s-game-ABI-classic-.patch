@@ -1,0 +1,91 @@
+From 8117883033d0dbb646873f987a24a795934d4394 Mon Sep 17 00:00:00 2001
+From: LockyZ <lockyz@localhost>
+Date: Thu, 19 Nov 2026 15:13:05 +0000
+Subject: [PATCH] Build for Quake II RTX Overdrive's game ABI (classic API 3,
+ no AQtion extension)
+
+Q2RTX Overdrive's engine extends the API 3 structures: entity_state_t
+gains oldEffects (after effects) and scale/alpha (after event), and
+game_export_t gains GetWaterLevel before ServerCommand. Match them, and
+export GetWaterLevel as the engine's own baseq2 does (the first in-use
+player's water level). Checked with an offsetof/sizeof probe of 75
+shared fields against the engine's headers: identical.
+
+Build with plain `make` (no USE_AQTION): no curl, libc only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ source/g_main.c   | 14 ++++++++++++++
+ source/game.h     |  2 ++
+ source/q_shared.h |  3 +++
+ 3 files changed, 19 insertions(+)
+
+diff --git a/source/g_main.c b/source/g_main.c
+index 2acdfd2..262db88 100644
+--- a/source/g_main.c
++++ b/source/g_main.c
+@@ -595,6 +595,19 @@ void ShutdownGame (void)
+   and global variables
+   =================
+ */
++/* Q2RTX Overdrive (q2rtx-overdrive branch): the engine's game_export_t has GetWaterLevel, the
++   first in-use player's water level (0-3) - as its own baseq2's GetPlayerWaterLevel. */
++static int Q2RTX_GetWaterLevel(void)
++{
++	int i;
++	for (i = 0; i < game.maxclients; i++) {
++		edict_t *ent = g_edicts + 1 + i;
++		if (ent->inuse && ent->client)
++			return ent->waterlevel;
++	}
++	return 0;
++}
++
+ game_export_t *GetGameAPI (game_import_t * import)
+ {
+ 	gi = *import;
+@@ -625,6 +638,7 @@ game_export_t *GetGameAPI (game_import_t * import)
+ 	globals.RunFrame = G_RunFrame;
+ 
+ 	globals.ServerCommand = ServerCommand;
++	globals.GetWaterLevel = Q2RTX_GetWaterLevel;
+ 
+ 	globals.edict_size = sizeof (edict_t);
+ 
+diff --git a/source/game.h b/source/game.h
+index ee304a8..4ab62f3 100644
+--- a/source/game.h
++++ b/source/game.h
+@@ -239,6 +239,8 @@ typedef struct
+   // server console.
+   // The game can issue gi.argc() / gi.argv() commands to get the rest
+   // of the parameters
++  // Q2RTX Overdrive (q2rtx-overdrive branch): the engine reads the first player's water level
++  int (*GetWaterLevel)(void);
+   void (*ServerCommand) (void);
+ 
+ #ifdef AQTION_EXTENSION
+diff --git a/source/q_shared.h b/source/q_shared.h
+index b0b9e83..4abef37 100644
+--- a/source/q_shared.h
++++ b/source/q_shared.h
+@@ -1411,6 +1411,7 @@ typedef struct entity_state_s
+   int skinnum;
+   // FROM 3.20 -FB
+   unsigned int effects;
++  unsigned int oldEffects;	// Q2RTX Overdrive (q2rtx-overdrive branch): engine-side field, left 0
+   // ^^^
+   int renderfx;
+   int solid;			// for client side prediction, 8*(bits 0-4) is x/y radius
+@@ -1420,6 +1421,8 @@ typedef struct entity_state_s
+   int sound;			// for looping sounds, to guarantee shutoff
+ 
+   int event;			// impulse events -- muzzle flashes, footsteps, etc
++  float scale;			// Q2RTX Overdrive: per-entity scale, 0 = unscaled
++  float alpha;			// Q2RTX Overdrive: 0 = opaque (only 0 < alpha < 1 is translucent)
+   // events only go out for a single frame, they
+   // are automatically cleared each frame
+ 
+-- 
+2.56.1
+

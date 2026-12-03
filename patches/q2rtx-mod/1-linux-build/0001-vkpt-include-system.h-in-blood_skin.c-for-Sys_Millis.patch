@@ -1,0 +1,28 @@
+From 387b7044cd6df489f21039bf6aba92130a0bfeba Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Wed, 18 Nov 2026 20:42:13 +0000
+Subject: [PATCH] vkpt: include system.h in blood_skin.c for Sys_Milliseconds
+
+gcc >= 14 treats implicit function declarations as errors, so the
+Linux build failed on this file.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/refresh/vkpt/blood_skin.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/refresh/vkpt/blood_skin.c b/src/refresh/vkpt/blood_skin.c
+index 3a624054..48609bfc 100644
+--- a/src/refresh/vkpt/blood_skin.c
++++ b/src/refresh/vkpt/blood_skin.c
+@@ -54,6 +54,7 @@ it is a stain on the skin, not a raised film.
+ */
+ 
+ #include "vkpt.h"
++#include "system/system.h" // Sys_Milliseconds (gcc >= 14: implicit decl is an error)
+ 
+ extern void cast_u32_to_f32_color(int color_index, const color_t* pcolor, float* color_f32, float hdr_factor);
+ 
+-- 
+2.56.1
+

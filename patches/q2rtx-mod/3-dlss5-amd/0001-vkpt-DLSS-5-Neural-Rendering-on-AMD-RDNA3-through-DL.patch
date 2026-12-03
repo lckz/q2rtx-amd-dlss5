@@ -1,0 +1,638 @@
+From f013ce658a4e5a0f8ed866b6953f91b526675eee Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Thu, 19 Nov 2026 12:18:38 +0000
+Subject: [PATCH 1/6] vkpt: DLSS 5 Neural Rendering on AMD RDNA3 through
+ DLSSNR-RDNA3
+
+On a GPU without NGX, pt_dlss5 now runs DLSS 5's network through
+nr::Runtime from mauri870/DLSSNR-RDNA3 (MIT), a Vulkan reimplementation
+that holds the network's e4m3 values as FP16 for RDNA3's FP16 matrix
+units. Nothing of NVIDIA's is built in: the shaders and the model
+(extracted from the player's own nvngx_dlssnr.dll) are read at run
+time from <basedir>/dlssnr-amd/.
+
+- CMake: with DLSSNR_AMD_PATH set (Linux), nr_runtime.cpp and
+  nr_native_plan.cpp are compiled into the client with the RDNA3
+  build's own defines, read from its linux/build/arch/rdna3.sh
+- dlssnr_amd.cpp/.h: a C front for nr::Runtime on the renderer's own
+  device and graphics queue; it owns an RGBA16F working image of the
+  frame's size and keeps every exception inside
+- device: Vulkan 1.3 (the network's SPIR-V targets it), and when the
+  device has them VK_KHR_cooperative_matrix,
+  VK_KHR_workgroup_memory_explicit_layout and the features nrvk.hpp
+  enables (int8, 8-bit storage, memory model, subgroup size control,
+  synchronization2)
+- DLSSNR.c: DLSS5ApplyAMD, the same encode/resolve passes as the NGX
+  path around the runtime, so pt_dlss5_preset/style/intensity/
+  local_structure/local_tone/automask/strength/colour/compare mean
+  the same; DLSS_OUTPUT and MOTION_BLUR are its scratch
+- main.c: on the tone-mapped TAA output after tone mapping, before FSR;
+  not in photo mode or behind the menu
+
+Measured on an RX 7900 XTX (RADV, Mesa 26.2.7), 2560x1080, demo1:
+102.9 FPS without, 43.5 FPS with the small model (13.3 ms a frame).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeLists.txt              |  28 ++++++
+ src/refresh/vkpt/DLSSNR.c       | 103 ++++++++++++++++++++
+ src/refresh/vkpt/DLSSNR.h       |   8 ++
+ src/refresh/vkpt/dlssnr_amd.cpp | 167 ++++++++++++++++++++++++++++++++
+ src/refresh/vkpt/dlssnr_amd.h   |  56 +++++++++++
+ src/refresh/vkpt/main.c         | 105 +++++++++++++++++++-
+ src/refresh/vkpt/vkpt.h         |   1 +
+ 7 files changed, 467 insertions(+), 1 deletion(-)
+ create mode 100644 src/refresh/vkpt/dlssnr_amd.cpp
+ create mode 100644 src/refresh/vkpt/dlssnr_amd.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index bb323407..c5fa3b67 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -895,6 +895,34 @@ IF(TARGET client)
+ 	endif()
+ ENDIF()
+ 
++# DLSS 5 Neural Rendering on AMD RDNA3, without NGX: nr::Runtime from mauri870/DLSSNR-RDNA3
++# (MIT), a Vulkan reimplementation of the network. Point DLSSNR_AMD_PATH at a checkout. The
++# host is compiled with the RDNA3 build's own defines (linux/build/arch/rdna3.sh), which must
++# match the shaders installed in <basedir>/dlssnr-amd/shaders - the runtime refuses a mismatch.
++IF(TARGET client AND NOT WIN32 AND DEFINED ENV{DLSSNR_AMD_PATH})
++	set(NR_ROOT "$ENV{DLSSNR_AMD_PATH}")
++	execute_process(
++		COMMAND bash -c "source linux/build/arch/rdna3.sh && printf '%s;' \"\${NR_PRODUCT_DEFINES[@]}\""
++		WORKING_DIRECTORY "${NR_ROOT}"
++		OUTPUT_VARIABLE NR_DEFINES
++		RESULT_VARIABLE NR_DEFINES_RESULT)
++	if(NOT NR_DEFINES_RESULT EQUAL 0 OR NR_DEFINES STREQUAL "")
++		message(FATAL_ERROR "DLSSNR_AMD_PATH=${NR_ROOT}: cannot read linux/build/arch/rdna3.sh")
++	endif()
++	message(STATUS "DLSS 5 on AMD (DLSSNR-RDNA3): ${NR_ROOT}")
++	set(NR_SOURCES
++		refresh/vkpt/dlssnr_amd.cpp
++		"${NR_ROOT}/linux/src/core/nr_runtime.cpp"
++		"${NR_ROOT}/linux/src/core/nr_native_plan.cpp")
++	target_sources(client PRIVATE ${NR_SOURCES})
++	set_source_files_properties(${NR_SOURCES} PROPERTIES
++		COMPILE_OPTIONS "-std=c++20;-w;${NR_DEFINES}"
++		INCLUDE_DIRECTORIES "${NR_ROOT}/linux/src/core")
++	target_compile_definitions(client PRIVATE USE_DLSSNR_AMD=1)
++	find_package(Threads REQUIRED)
++	target_link_libraries(client Threads::Threads)
++ENDIF()
++
+ TARGET_INCLUDE_DIRECTORIES(baseq2 PRIVATE ../inc)
+ 
+ IF(TARGET client)
+diff --git a/src/refresh/vkpt/DLSSNR.c b/src/refresh/vkpt/DLSSNR.c
+index a82fe0ef..34698356 100644
+--- a/src/refresh/vkpt/DLSSNR.c
++++ b/src/refresh/vkpt/DLSSNR.c
+@@ -75,6 +75,9 @@ pt_dlss5_strength above 1 speeds it up.
+ #include "vkpt.h"
+ #include "DLSS.h"
+ #include "DLSSNR.h"
++#ifdef USE_DLSSNR_AMD
++#include "dlssnr_amd.h"
++#endif
+ #include "system/system.h"
+ 
+ /* nvngx_dlssnr.dll exists for Windows only, so elsewhere DLSS 5 is never available:
+@@ -336,6 +339,9 @@ void DLSS5_Shutdown(void)
+ {
+     DLSS5_ReleaseNGX();
+     DestroyFeedback();
++#ifdef USE_DLSSNR_AMD
++    DLSSNRAMD_Shutdown();
++#endif
+ 
+     Cmd_RemoveCommand("dlss5_info");
+ }
+@@ -896,3 +902,100 @@ void DLSS5Apply(VkCommandBuffer cmd, qboolean resetHistory)
+     if (drugs)
+         FeedbackOut(cmd, width, height);
+ }
++
++#ifdef USE_DLSSNR_AMD
++/* DLSS 5 ON AMD (dlssnr_amd.cpp): the same passes as DLSS5Apply, with nr::Runtime in NGX's place.
++   On a GPU without NGX the frame never reaches DLSS_OUTPUT, so the frame is copied in and the
++   answer copied back: TAA_OUTPUT (or whatever `frame` is) comes out as DLSS5Apply leaves
++   DLSS_OUTPUT, and everything after - FSR, the final blit - is unchanged.
++     frame -> DLSS_OUTPUT, encode in place (linear -> sRGB, what the model was trained on)
++     DLSS_OUTPUT -> the runtime's working image, the network in place on it
++     working image -> MOTION_BLUR (the model's answer, where the resolve reads it)
++     resolve into DLSS_OUTPUT (strength, colour, compare as on NVIDIA), DLSS_OUTPUT -> frame
++   The copies are a few MB at the sizes this runs at; the network is milliseconds. */
++static qboolean amdReported;
++
++qboolean DLSS5EnabledAMD(void)
++{
++    return cvar_pt_dlss5 && cvar_pt_dlss5->integer != 0 && qvk.supports_dlssnr_amd && !DLSSEnabled();
++}
++
++static void AllBarrier(VkCommandBuffer cmd)
++{
++    VkMemoryBarrier b = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++    };
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++        0, 1, &b, 0, NULL, 0, NULL);
++}
++
++static void CopyRegion(VkCommandBuffer cmd, VkImage src, VkImage dst, uint32_t width, uint32_t height)
++{
++    const VkImageCopy region = {
++        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++        .extent = { width, height, 1 },
++    };
++    vkCmdCopyImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++}
++
++void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t height)
++{
++    if (!DLSS5EnabledAMD())
++        return;
++
++    const dlssnr_amd_device_t dev = {
++        .instance = qvk.instance,
++        .physical = qvk.physical_device,
++        .device = qvk.device,
++        .queue = qvk.queue_graphics,
++        .queue_family = (uint32_t)qvk.queue_idx_graphics,
++    };
++    /* pt_dlss5_preset: 1 the full (310.8) network; 2 the fast one and 0 the DLL default are
++       both the 310.9.16 small model, as on NVIDIA. */
++    const int model = cvar_pt_dlss5_preset->integer == 1 ? 0 : 1;
++    VkImage work = DLSSNRAMD_Image(cmd, &dev, Cvar_VariableString("basedir"), width, height, model);
++    if (!work) {
++        if (!amdReported)
++            Com_WPrintf("DLSS 5 on AMD is off: %s\n", DLSSNRAMD_LastError());
++        amdReported = qtrue;
++        return;
++    }
++    amdReported = qfalse;
++
++    AllBarrier(cmd);
++    CopyRegion(cmd, frame, qvk.images[VKPT_IMG_DLSS_OUTPUT], width, height);
++    AllBarrier(cmd);
++    Convert(cmd, 0, width, height);
++    AllBarrier(cmd);
++    CopyRegion(cmd, qvk.images[VKPT_IMG_DLSS_OUTPUT], work, width, height);
++    AllBarrier(cmd);
++
++    const dlssnr_amd_controls_t controls = {
++        .model = model,
++        .intensity = cvar_pt_dlss5_intensity->value,
++        .local_structure = cvar_pt_dlss5_local_structure->value,
++        .local_tone = cvar_pt_dlss5_local_tone->value,
++        .style = cvar_pt_dlss5_style->integer,
++        .automatic_mask = cvar_pt_dlss5_automask->integer,
++    };
++    if (!DLSSNRAMD_Record(cmd, &controls)) {
++        /* Nothing was written to `frame`: the copies so far only read it. */
++        const char* why = DLSSNRAMD_LastError();
++        if (why[0] && !amdReported)
++            Com_WPrintf("DLSS 5 on AMD is off: %s\n", why);
++        amdReported = why[0] != 0;
++        return;
++    }
++
++    AllBarrier(cmd);
++    CopyRegion(cmd, work, qvk.images[VKPT_IMG_MOTION_BLUR], width, height);
++    AllBarrier(cmd);
++    Convert(cmd, 1, width, height);
++    AllBarrier(cmd);
++    CopyRegion(cmd, qvk.images[VKPT_IMG_DLSS_OUTPUT], frame, width, height);
++    AllBarrier(cmd);
++}
++#endif
+diff --git a/src/refresh/vkpt/DLSSNR.h b/src/refresh/vkpt/DLSSNR.h
+index 5b1f69da..f76b0be7 100644
+--- a/src/refresh/vkpt/DLSSNR.h
++++ b/src/refresh/vkpt/DLSSNR.h
+@@ -82,6 +82,14 @@ void DLSS5ConvertPush(int mode, uint32_t width, uint32_t height, qboolean hdr, d
+ NVSDK_NGX_Parameter* DLSS5DescribeEvaluation(qboolean resetHistory, uint32_t guideWidth, uint32_t guideHeight,
+                                              NVSDK_NGX_Handle** feature);
+ qboolean DLSS5Evaluated(NVSDK_NGX_Result result);
++/* DLSS 5 on AMD RDNA3 without NGX (dlssnr_amd.cpp, USE_DLSSNR_AMD): pt_dlss5 on, the device has
++   what the network needs, and NVIDIA's DLSS is not running. DLSS5ApplyAMD records the pass in
++   place on `frame` (linear, tone-mapped, HUD-less, GENERAL), width x height from its origin. */
++#ifdef USE_DLSSNR_AMD
++qboolean DLSS5EnabledAMD(void);
++void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t height);
++#endif
++
+ /* pt_dlss5_volumetric: whether DLSS5_MASK goes in as DLSSNR.ControlMask this frame */
+ qboolean DLSS5ControlMask(void);
+ 
+diff --git a/src/refresh/vkpt/dlssnr_amd.cpp b/src/refresh/vkpt/dlssnr_amd.cpp
+new file mode 100644
+index 00000000..7a19eca4
+--- /dev/null
++++ b/src/refresh/vkpt/dlssnr_amd.cpp
+@@ -0,0 +1,167 @@
++// See dlssnr_amd.h. Everything thrown by nr::Runtime stops at this file.
++#include "dlssnr_amd.h"
++#include "nr_runtime.hpp"
++
++#include <exception>
++#include <memory>
++#include <stdexcept>
++#include <string>
++
++namespace {
++
++struct State {
++    dlssnr_amd_device_t dev{};
++    std::unique_ptr<nr::Runtime> runtime;
++    VkImage image = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    uint32_t width = 0, height = 0;
++    int model = -1;
++    bool failed = false;   // for this width/height/model
++    std::string error;
++};
++State s;
++
++void release_image()
++{
++    if (s.image) vkDestroyImage(s.dev.device, s.image, nullptr);
++    if (s.memory) vkFreeMemory(s.dev.device, s.memory, nullptr);
++    s.image = VK_NULL_HANDLE;
++    s.memory = VK_NULL_HANDLE;
++}
++
++void release_all()
++{
++    s.runtime.reset();
++    release_image();
++}
++
++void make_image(uint32_t width, uint32_t height)
++{
++    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ci.imageType = VK_IMAGE_TYPE_2D;
++    ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
++    ci.extent = {width, height, 1};
++    ci.mipLevels = ci.arrayLayers = 1;
++    ci.samples = VK_SAMPLE_COUNT_1_BIT;
++    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    if (vkCreateImage(s.dev.device, &ci, nullptr, &s.image) != VK_SUCCESS)
++        throw std::runtime_error("vkCreateImage failed for the working image");
++
++    VkMemoryRequirements req;
++    vkGetImageMemoryRequirements(s.dev.device, s.image, &req);
++    VkPhysicalDeviceMemoryProperties props;
++    vkGetPhysicalDeviceMemoryProperties(s.dev.physical, &props);
++    uint32_t type = UINT32_MAX;
++    for (uint32_t i = 0; i < props.memoryTypeCount && type == UINT32_MAX; i++)
++        if ((req.memoryTypeBits & (1u << i)) &&
++            (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++            type = i;
++    if (type == UINT32_MAX) throw std::runtime_error("no device-local memory for the working image");
++
++    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    ai.allocationSize = req.size;
++    ai.memoryTypeIndex = type;
++    if (vkAllocateMemory(s.dev.device, &ai, nullptr, &s.memory) != VK_SUCCESS)
++        throw std::runtime_error("vkAllocateMemory failed for the working image");
++    vkBindImageMemory(s.dev.device, s.image, s.memory, 0);
++}
++
++} // namespace
++
++extern "C" VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_t* dev, const char* root,
++                                   uint32_t width, uint32_t height, int model)
++{
++    if (s.runtime && s.width == width && s.height == height && s.model == model)
++        return s.image;
++    if (s.failed && s.width == width && s.height == height && s.model == model)
++        return VK_NULL_HANDLE;
++
++    if (s.runtime || s.image)
++        vkDeviceWaitIdle(s.dev.device);
++    release_all();
++    s.dev = *dev;
++    s.width = width;
++    s.height = height;
++    s.model = model;
++    s.failed = false;
++    s.error.clear();
++
++    try {
++        nr::HostDevice host;
++        host.instance = dev->instance;
++        host.physical = dev->physical;
++        host.device = dev->device;
++        host.queue = dev->queue;
++        host.queue_family = dev->queue_family;
++
++        nr::RuntimeConfig config;
++        config.root = root;
++        config.width = width;
++        config.height = height;
++        config.colour_format = VK_FORMAT_R16G16B16A16_SFLOAT;
++        config.network = model;
++
++        make_image(width, height);
++        s.runtime = std::make_unique<nr::Runtime>(host, config);
++    } catch (const std::exception& e) {
++        s.error = e.what();
++        s.failed = true;
++        release_all();
++        return VK_NULL_HANDLE;
++    }
++
++    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.image = s.image;
++    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                         0, 0, nullptr, 0, nullptr, 1, &b);
++    return s.image;
++}
++
++extern "C" int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* c)
++{
++    if (!s.runtime) return 0;
++
++    try {
++        nr::ColourFrame frame;
++        frame.image = s.image;
++        frame.format = VK_FORMAT_R16G16B16A16_SFLOAT;
++        frame.width = s.width;
++        frame.height = s.height;
++        frame.before = frame.after = VK_IMAGE_LAYOUT_GENERAL;
++        frame.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++
++        nr::Controls controls;
++        controls.intensity = c->intensity;
++        controls.local_structure = c->local_structure;
++        controls.local_tone = c->local_tone;
++        controls.style = c->style;
++        controls.automatic_mask = c->automatic_mask != 0;
++
++        return s.runtime->record(cmd, frame, controls).applied ? 1 : 0;
++    } catch (const std::exception& e) {
++        s.error = e.what();
++        s.failed = true;
++        return 0;
++    }
++}
++
++extern "C" void DLSSNRAMD_Shutdown(void)
++{
++    if (s.dev.device) release_all();
++    s = State{};
++}
++
++extern "C" const char* DLSSNRAMD_LastError(void)
++{
++    return s.error.c_str();
++}
+diff --git a/src/refresh/vkpt/dlssnr_amd.h b/src/refresh/vkpt/dlssnr_amd.h
+new file mode 100644
+index 00000000..1e28ac28
+--- /dev/null
++++ b/src/refresh/vkpt/dlssnr_amd.h
+@@ -0,0 +1,56 @@
++/*
++DLSS 5 Neural Rendering on AMD RDNA3 without NGX: a C front for nr::Runtime from
++mauri870/DLSSNR-RDNA3 (MIT, a Vulkan reimplementation of NVIDIA's DLSS 5 network). Built only
++when CMake finds DLSSNR_AMD_PATH (USE_DLSSNR_AMD). The network's shaders and the model (made from
++the player's own nvngx_dlssnr.dll) live in <basedir>/dlssnr-amd/; nothing of NVIDIA's is built in.
++
++The runtime records into the caller's command buffer on the caller's device and queue. It works
++in place on an RGBA16F image of exactly the frame's size, holding sRGB-encoded values in [0,1];
++this front owns that image (DLSSNRAMD_Image) so the renderer can copy into and out of it.
++*/
++#pragma once
++#include <stdint.h>
++#include <vulkan/vulkan.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    VkInstance       instance;
++    VkPhysicalDevice physical;
++    VkDevice         device;
++    VkQueue          queue;
++    uint32_t         queue_family;
++} dlssnr_amd_device_t;
++
++typedef struct {
++    int   model;            /* 0 the 310.8 model (dlssnr.bin), 1 the 310.9.16 small model (dlssnr-small.bin) */
++    float intensity;        /* nr::Controls::intensity */
++    float local_structure;  /* nr::Controls::local_structure */
++    float local_tone;       /* nr::Controls::local_tone */
++    int   style;            /* nr::Controls::style */
++    int   automatic_mask;   /* nr::Controls::automatic_mask */
++} dlssnr_amd_controls_t;
++
++/* The runtime and its working image for width x height and the model, (re)made when either
++   changes; the device must be idle for a remake, so this waits for it then. `root` is the folder
++   that holds dlssnr-amd/. A new image's move to GENERAL is recorded into cmd, so the caller can
++   copy into it right after. Returns the working image (in GENERAL from here on), or
++   VK_NULL_HANDLE on failure - DLSSNRAMD_LastError says why, and later calls with the same
++   size and model fail at once instead of retrying every frame. */
++VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_t* dev, const char* root,
++                        uint32_t width, uint32_t height, int model);
++
++/* Records the network into cmd, in place on DLSSNRAMD_Image's image. The caller has the image in
++   GENERAL with its writes made visible. Returns non-zero when the network was applied. */
++int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* controls);
++
++/* Everything released. The device must be idle. */
++void DLSSNRAMD_Shutdown(void);
++
++const char* DLSSNRAMD_LastError(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/refresh/vkpt/main.c b/src/refresh/vkpt/main.c
+index 90ffc163..bcb36435 100644
+--- a/src/refresh/vkpt/main.c
++++ b/src/refresh/vkpt/main.c
+@@ -783,6 +783,13 @@ const char *vk_requested_device_extensions_ngx[] = {
+ 	VK_NVX_IMAGE_VIEW_HANDLE
+ };
+ 
++/* DLSS 5 on AMD RDNA3 (dlssnr_amd.cpp): the cooperative matrix the network multiplies with, and the
++   explicit workgroup layouts four of its kernels use. Requested only when the device has both. */
++const char *vk_requested_device_extensions_dlssnr_amd[] = {
++	VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
++	VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
++};
++
+ const char *vk_requested_device_extensions_debug[] = {
+ 	VK_EXT_DEBUG_MARKER_EXTENSION_NAME,
+ };
+@@ -793,7 +800,9 @@ static const VkApplicationInfo vk_app_info = {
+ 	.applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+ 	.pEngineName        = "vkpt",
+ 	.engineVersion      = VK_MAKE_VERSION(1, 0, 0),
+-	.apiVersion         = VK_API_VERSION_1_2,
++	/* 1.3: DLSS 5 on AMD (dlssnr_amd.cpp) runs SPIR-V built for Vulkan 1.3 and calls its core
++	   functions (vkCmdPipelineBarrier2). Every other path only needs 1.2. */
++	.apiVersion         = VK_API_VERSION_1_3,
+ };
+ 
+ /* use this to override file names */
+@@ -2719,6 +2728,18 @@ init_vulkan(void)
+ 		qvk.supports_ngx = (found == LENGTH(vk_requested_device_extensions_ngx));
+ 		if (!qvk.supports_ngx)
+ 			Com_Printf("NVX extensions not available: DLSS, DLSS-G and DLSS 5 are disabled on this GPU.\n");
++
++#ifdef USE_DLSSNR_AMD
++		found = 0;
++		for (int j = 0; j < LENGTH(vk_requested_device_extensions_dlssnr_amd); j++)
++			for (uint32_t k = 0; k < num_ext; k++)
++				if (!strcmp(ext_properties[k].extensionName, vk_requested_device_extensions_dlssnr_amd[j]))
++				{
++					found++;
++					break;
++				}
++		qvk.supports_dlssnr_amd = (found == LENGTH(vk_requested_device_extensions_dlssnr_amd));
++#endif
+ 	}
+ 
+ 	{
+@@ -2807,6 +2828,40 @@ init_vulkan(void)
+ 	}
+ 	Com_Printf("FP16 support: %s\n", qvk.supports_fp16 ? "yes" : "no");
+ 
++#ifdef USE_DLSSNR_AMD
++	/* What nr::Runtime needs on RDNA3 (DLSSNR-RDNA3's nrvk.hpp enables exactly these). */
++	if (qvk.supports_dlssnr_amd)
++	{
++		VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wml = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
++		};
++		VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
++			.pNext = &wml,
++		};
++		VkPhysicalDeviceVulkan13Features f13 = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
++			.pNext = &coop,
++		};
++		VkPhysicalDeviceVulkan12Features f12 = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
++			.pNext = &f13,
++		};
++		VkPhysicalDeviceFeatures2 query = {
++			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++			.pNext = &f12,
++		};
++		vkGetPhysicalDeviceFeatures2(qvk.physical_device, &query);
++		qvk.supports_dlssnr_amd = qvk.supports_fp16
++			&& coop.cooperativeMatrix
++			&& wml.workgroupMemoryExplicitLayout && wml.workgroupMemoryExplicitLayout8BitAccess
++			&& wml.workgroupMemoryExplicitLayout16BitAccess
++			&& f12.shaderInt8 && f12.storageBuffer8BitAccess && f12.vulkanMemoryModel
++			&& f13.subgroupSizeControl && f13.synchronization2;
++	}
++	Com_Printf("DLSS 5 on AMD (cooperative matrix): %s\n", qvk.supports_dlssnr_amd ? "yes" : "no");
++#endif
++
+ 	vkGetPhysicalDeviceMemoryProperties(qvk.physical_device, &qvk.mem_properties);
+ 
+ 	/* queue family and create physical device */
+@@ -3124,6 +3179,7 @@ init_vulkan(void)
+ 	max_extension_count += 1; /* VK_NV_partitioned_acceleration_structure */
+ 	max_extension_count += 1; /* VK_NV_cluster_acceleration_structure */
+ 	max_extension_count += 1; /* VK_EXT_memory_budget */
++	max_extension_count += LENGTH(vk_requested_device_extensions_dlssnr_amd);
+ 
+ 	const char** device_extensions = alloca(sizeof(char*) * max_extension_count);
+ 	uint32_t device_extension_count = 0;
+@@ -3226,6 +3282,36 @@ init_vulkan(void)
+ 			budget_ext, LENGTH(budget_ext));
+ 	}
+ 
++#ifdef USE_DLSSNR_AMD
++	VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR device_features_nr_wml = {
++		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
++		.workgroupMemoryExplicitLayout = VK_TRUE,
++		.workgroupMemoryExplicitLayout8BitAccess = VK_TRUE,
++		.workgroupMemoryExplicitLayout16BitAccess = VK_TRUE,
++	};
++	VkPhysicalDeviceCooperativeMatrixFeaturesKHR device_features_nr_coop = {
++		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
++		.pNext = &device_features_nr_wml,
++		.cooperativeMatrix = VK_TRUE,
++	};
++	VkPhysicalDeviceVulkan13Features device_features_nr_vk13 = {
++		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
++		.pNext = &device_features_nr_coop,
++		.subgroupSizeControl = VK_TRUE,
++		.synchronization2 = VK_TRUE,
++	};
++	if (qvk.supports_dlssnr_amd)
++	{
++		append_string_list(device_extensions, &device_extension_count, max_extension_count,
++			vk_requested_device_extensions_dlssnr_amd, LENGTH(vk_requested_device_extensions_dlssnr_amd));
++		device_features_vk12.storageBuffer8BitAccess = VK_TRUE;
++		device_features_vk12.shaderInt8 = VK_TRUE;
++		device_features_vk12.vulkanMemoryModel = VK_TRUE;
++		device_features_nr_wml.pNext = (void*)device_features.pNext;
++		device_features.pNext = &device_features_nr_vk13;
++	}
++#endif
++
+ 	/* THE PARTITIONED TLAS (pt_ptlas): the extension and its feature, when the
+ 	   picked device has both - the A/B's twin of the D3D12 renderer's NVAPI route. */
+ 	VkPhysicalDevicePartitionedAccelerationStructureFeaturesNV device_features_ptlas = {
+@@ -7550,6 +7636,23 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
+ 			}
+ 			END_PERF_MARKER(post_cmd_buf, PROFILER_TONE_MAPPING);
+ 
++#ifdef USE_DLSSNR_AMD
++			/* DLSS 5 on AMD (DLSSNR.c, dlssnr_amd.cpp): on the tone-mapped, HUD-less TAA
++			   output, before FSR - with FSR on it therefore runs at the render resolution and
++			   FSR upscales its answer. Not in photo mode (accumulation stays the reference) or
++			   behind the menu. DLSS_OUTPUT and MOTION_BLUR are its scratch, both display-sized:
++			   a supersampled TAA output (viewsize > 100) does not fit them. */
++			if (DLSS5EnabledAMD() && !qvk.frame_menu_mode && !ref_mode.enable_accumulation
++				&& qvk.extent_taa_output.width <= qvk.extent_unscaled.width
++				&& qvk.extent_taa_output.height <= qvk.extent_unscaled.height)
++			{
++				BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_DLSS5);
++				DLSS5ApplyAMD(post_cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT],
++					qvk.extent_taa_output.width, qvk.extent_taa_output.height);
++				END_PERF_MARKER(post_cmd_buf, PROFILER_DLSS5);
++			}
++#endif
++
+ 			/* FSR 1 (EASU upscale + RCAS sharpen) on the tone-mapped TAA output.
+ 			   Before 4530abb5 this ran before tone mapping; FSR is specified on
+ 			   perceptual (tone-mapped) input, as in upstream Q2RTX. Skipped in menu
+diff --git a/src/refresh/vkpt/vkpt.h b/src/refresh/vkpt/vkpt.h
+index 83f67c15..f5665419 100644
+--- a/src/refresh/vkpt/vkpt.h
++++ b/src/refresh/vkpt/vkpt.h
+@@ -316,6 +316,7 @@ typedef struct QVK_s {
+ 	/* VK_NVX_binary_import + VK_NVX_image_view_handle on the picked device. NGX (DLSS,
+ 	   DLSS-G, DLSS 5) cannot run without them, and only NVIDIA drivers expose them. */
+ 	bool                        supports_ngx;
++	bool supports_dlssnr_amd; /* DLSS 5 on AMD: dlssnr_amd.cpp's device needs (main.c) */
+ 	bool                        supports_device_fault;   /* VK_EXT_device_fault */
+ 	bool                        supports_checkpoints;    /* VK_NV_device_diagnostic_checkpoints */
+ 	bool                        supports_address_binding_report; /* VK_EXT_device_address_binding_report */
+-- 
+2.56.1
+

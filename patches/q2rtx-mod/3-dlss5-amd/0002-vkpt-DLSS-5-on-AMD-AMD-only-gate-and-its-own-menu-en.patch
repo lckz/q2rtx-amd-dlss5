@@ -1,0 +1,83 @@
+From 4272de1f54b4f6ae58bbd28d59177328d8d7b444 Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Thu, 19 Nov 2026 12:20:10 +0000
+Subject: [PATCH 2/6] vkpt: DLSS 5 on AMD - AMD-only gate and its own menu
+ entry
+
+- the path needs AMD (vendor 0x1002): other vendors expose FP16
+  cooperative matrices too, but the kernels are written for RDNA3's
+  wave32 fragment layout
+- pt_dlss5_amd_available (ROM): the GPU can run it and
+  dlssnr-amd/dlssnr-small.bin is installed; logged when the model is
+  missing
+- video menu: "DLSS 5 Neural Rendering (AMD)" and the existing DLSS 5
+  settings page, shown on it
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ baseq2/q2rtx.menu       |  9 +++++++++
+ src/refresh/vkpt/main.c | 21 ++++++++++++++++++++-
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/baseq2/q2rtx.menu b/baseq2/q2rtx.menu
+index e0b50c70..5933b081 100644
+--- a/baseq2/q2rtx.menu
++++ b/baseq2/q2rtx.menu
+@@ -349,6 +349,15 @@ begin video_reconstruction
+     endif
+     endif
+     endif
++    // DLSS 5 on AMD RDNA3 without NGX (DLSSNR.c, DLSS5ApplyAMD). main.c sets
++    // pt_dlss5_amd_available when the GPU can run it and dlssnr-amd/ holds the model.
++    ifeq pt_dlss5_amd_available 1
++    pairs --status "DLSS 5 neural rendering on AMD (DLSSNR-RDNA3). Runs on the tone-mapped frame before FSR and the HUD; costs ~13 ms at 2560x1080 on an RX 7900 XTX (pt_dlss5)" \
++        "DLSS 5 Neural Rendering (AMD)" pt_dlss5 off 0 on 1
++    ifneq pt_dlss5 0
++        action "DLSS 5 settings..." pushmenu dlss5
++    endif
++    endif
+     blank
+     toggle --status "only when rendering below native: resolution scale < 100 or dynamic resolution (flt_fsr_enable)" "AMD FSR 1.0" flt_fsr_enable
+     range --status "lower is sharper (flt_fsr_sharpness)" "AMD FSR 1.0 sharpness" flt_fsr_sharpness 0 2 0.01
+diff --git a/src/refresh/vkpt/main.c b/src/refresh/vkpt/main.c
+index bcb36435..ab602c2e 100644
+--- a/src/refresh/vkpt/main.c
++++ b/src/refresh/vkpt/main.c
+@@ -2829,7 +2829,15 @@ init_vulkan(void)
+ 	Com_Printf("FP16 support: %s\n", qvk.supports_fp16 ? "yes" : "no");
+ 
+ #ifdef USE_DLSSNR_AMD
+-	/* What nr::Runtime needs on RDNA3 (DLSSNR-RDNA3's nrvk.hpp enables exactly these). */
++	/* What nr::Runtime needs on RDNA3 (DLSSNR-RDNA3's nrvk.hpp enables exactly these). AMD
++	   only: other vendors have FP16 cooperative matrices too, but the kernels are written for
++	   RDNA3's wave32 fragment layout and refuse anything else. */
++	if (qvk.supports_dlssnr_amd)
++	{
++		VkPhysicalDeviceProperties props;
++		vkGetPhysicalDeviceProperties(qvk.physical_device, &props);
++		qvk.supports_dlssnr_amd = props.vendorID == 0x1002;
++	}
+ 	if (qvk.supports_dlssnr_amd)
+ 	{
+ 		VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wml = {
+@@ -2860,6 +2868,17 @@ init_vulkan(void)
+ 			&& f13.subgroupSizeControl && f13.synchronization2;
+ 	}
+ 	Com_Printf("DLSS 5 on AMD (cooperative matrix): %s\n", qvk.supports_dlssnr_amd ? "yes" : "no");
++	{
++		/* The menu's entry (q2rtx.menu): the device can, and the model is installed. */
++		char path[MAX_OSPATH];
++		Q_snprintf(path, sizeof(path), "%s/dlssnr-amd/dlssnr-small.bin", Cvar_VariableString("basedir"));
++		FILE* model = qvk.supports_dlssnr_amd ? fopen(path, "rb") : NULL;
++		if (model)
++			fclose(model);
++		else if (qvk.supports_dlssnr_amd)
++			Com_Printf("DLSS 5 on AMD: no model at %s (see dlssnr-amd setup)\n", path);
++		Cvar_FullSet("pt_dlss5_amd_available", model ? "1" : "0", CVAR_ROM, FROM_CODE);
++	}
+ #endif
+ 
+ 	vkGetPhysicalDeviceMemoryProperties(qvk.physical_device, &qvk.mem_properties);
+-- 
+2.56.1
+

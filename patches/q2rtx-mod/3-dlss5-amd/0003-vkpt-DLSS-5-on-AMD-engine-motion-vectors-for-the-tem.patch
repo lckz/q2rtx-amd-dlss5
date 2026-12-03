@@ -1,0 +1,199 @@
+From 8e50d07ed6d89ed41e05eeb71968fa2dae89d684 Mon Sep 17 00:00:00 2001
+From: Manolo Mancebo <lockyz@gmail.com>
+Date: Thu, 19 Nov 2026 12:51:53 +0000
+Subject: [PATCH 3/6] vkpt: DLSS 5 on AMD - engine motion vectors for the
+ temporal path
+
+The runtime is now built with nr::TemporalConfig and recorded with
+record_engine: the pre block's history features and the post block's
+blend of the reprojected previous answer, fed with Q2RTX's own backward
+motion vectors instead of no history at all.
+
+- motion: PT_DLSS_MOTION, which asvgf_taau.comp writes on every TAA pass
+  at the TAA output's grid, in UV; scaled by the region's width/height,
+  the same values DLSS5Apply gives NGX as DLSSNR.MVecScaleX/Y
+- no depth: the runtime's default reads the vector at the pixel itself,
+  as NVIDIA's DLL does without DLSSNR.Depth
+- reset: vkpt_dlss5_take_history_reset(), as on the NGX path
+- logged once when the temporal history is first consumed
+
+RX 7900 XTX, 5120x2160 at 50% + FSR, demo1: 41.9 FPS (42.1 without
+motion vectors), 1% low 35.6 (33.0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/refresh/vkpt/DLSSNR.c       | 23 +++++++++++++++++++++--
+ src/refresh/vkpt/DLSSNR.h       |  2 +-
+ src/refresh/vkpt/dlssnr_amd.cpp | 31 ++++++++++++++++++++++++++++---
+ src/refresh/vkpt/dlssnr_amd.h   | 22 +++++++++++++++++++---
+ src/refresh/vkpt/main.c         |  3 ++-
+ 5 files changed, 71 insertions(+), 10 deletions(-)
+
+diff --git a/src/refresh/vkpt/DLSSNR.c b/src/refresh/vkpt/DLSSNR.c
+index 34698356..205d6462 100644
+--- a/src/refresh/vkpt/DLSSNR.c
++++ b/src/refresh/vkpt/DLSSNR.c
+@@ -941,7 +941,7 @@ static void CopyRegion(VkCommandBuffer cmd, VkImage src, VkImage dst, uint32_t w
+     vkCmdCopyImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+ }
+ 
+-void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t height)
++void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t height, qboolean resetHistory)
+ {
+     if (!DLSS5EnabledAMD())
+         return;
+@@ -981,7 +981,26 @@ void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t
+         .style = cvar_pt_dlss5_style->integer,
+         .automatic_mask = cvar_pt_dlss5_automask->integer,
+     };
+-    if (!DLSSNRAMD_Record(cmd, &controls)) {
++    /* PT_DLSS_MOTION: asvgf_taau.comp writes it on every TAA pass, at the TAA output's own
++       grid, in UV - the vectors DLSS5Apply hands NGX, scaled the same way. */
++    const dlssnr_amd_motion_t motion = {
++        .image = qvk.images[VKPT_IMG_PT_DLSS_MOTION],
++        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
++        .width = width,
++        .height = height,
++        .texture_width = IMG_WIDTH_TAA,
++        .texture_height = IMG_HEIGHT_TAA,
++        .scale_x = (float)width,
++        .scale_y = (float)height,
++        .reset = resetHistory ? 1 : 0,
++    };
++    static qboolean temporalReported;
++    const int recorded = DLSSNRAMD_Record(cmd, &controls, &motion);
++    if (recorded == 2 && !temporalReported) {
++        Com_Printf("DLSS 5 on AMD: temporal history in use (engine motion vectors, %ux%u)\n", width, height);
++        temporalReported = qtrue;
++    }
++    if (!recorded) {
+         /* Nothing was written to `frame`: the copies so far only read it. */
+         const char* why = DLSSNRAMD_LastError();
+         if (why[0] && !amdReported)
+diff --git a/src/refresh/vkpt/DLSSNR.h b/src/refresh/vkpt/DLSSNR.h
+index f76b0be7..e043af4c 100644
+--- a/src/refresh/vkpt/DLSSNR.h
++++ b/src/refresh/vkpt/DLSSNR.h
+@@ -87,7 +87,7 @@ qboolean DLSS5Evaluated(NVSDK_NGX_Result result);
+    place on `frame` (linear, tone-mapped, HUD-less, GENERAL), width x height from its origin. */
+ #ifdef USE_DLSSNR_AMD
+ qboolean DLSS5EnabledAMD(void);
+-void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t height);
++void DLSS5ApplyAMD(VkCommandBuffer cmd, VkImage frame, uint32_t width, uint32_t height, qboolean resetHistory);
+ #endif
+ 
+ /* pt_dlss5_volumetric: whether DLSS5_MASK goes in as DLSSNR.ControlMask this frame */
+diff --git a/src/refresh/vkpt/dlssnr_amd.cpp b/src/refresh/vkpt/dlssnr_amd.cpp
+index 7a19eca4..de1a084e 100644
+--- a/src/refresh/vkpt/dlssnr_amd.cpp
++++ b/src/refresh/vkpt/dlssnr_amd.cpp
+@@ -105,8 +105,15 @@ extern "C" VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_
+         config.colour_format = VK_FORMAT_R16G16B16A16_SFLOAT;
+         config.network = model;
+ 
++        // The temporal path: the pre block's history features and the post block's blend of
++        // the reprojected previous answer, fed with the engine's own motion vectors. Its
++        // shader variants are built with the network (build_network.py), into shaders/temporal.
++        nr::TemporalConfig temporal;
++        temporal.enable = true;
++        temporal.shaders = std::string(root) + "/dlssnr-amd/shaders/temporal";
++
+         make_image(width, height);
+-        s.runtime = std::make_unique<nr::Runtime>(host, config);
++        s.runtime = std::make_unique<nr::Runtime>(host, config, nr::ControlMaskConfig{}, temporal);
+     } catch (const std::exception& e) {
+         s.error = e.what();
+         s.failed = true;
+@@ -126,7 +133,7 @@ extern "C" VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_
+     return s.image;
+ }
+ 
+-extern "C" int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* c)
++extern "C" int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* c, const dlssnr_amd_motion_t* m)
+ {
+     if (!s.runtime) return 0;
+ 
+@@ -147,7 +154,25 @@ extern "C" int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t
+         controls.style = c->style;
+         controls.automatic_mask = c->automatic_mask != 0;
+ 
+-        return s.runtime->record(cmd, frame, controls).applied ? 1 : 0;
++        nr::EngineFrame engine;
++        engine.colour = frame;
++        engine.motion.image = m->image;
++        engine.motion.format = m->format;
++        engine.motion.width = m->width;
++        engine.motion.height = m->height;
++        engine.motion.before = engine.motion.after = VK_IMAGE_LAYOUT_GENERAL;
++        engine.motion.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        engine.motion_texture_width = m->texture_width;
++        engine.motion_texture_height = m->texture_height;
++        engine.motion_scale_x = m->scale_x;
++        engine.motion_scale_y = m->scale_y;
++        engine.reset = m->reset != 0;
++        engine.feature = 1;
++        // No depth: the runtime's default reads the vector at the pixel itself, as NVIDIA's
++        // DLL does unless told otherwise ("Motion Without Depth").
++        const nr::EngineResult r = s.runtime->record_engine(cmd, engine, controls);
++        return !r.frame.applied ? 0 : r.history_consumed ? 2 : 1;
+     } catch (const std::exception& e) {
+         s.error = e.what();
+         s.failed = true;
+diff --git a/src/refresh/vkpt/dlssnr_amd.h b/src/refresh/vkpt/dlssnr_amd.h
+index 1e28ac28..8768a8bc 100644
+--- a/src/refresh/vkpt/dlssnr_amd.h
++++ b/src/refresh/vkpt/dlssnr_amd.h
+@@ -33,6 +33,20 @@ typedef struct {
+     int   automatic_mask;   /* nr::Controls::automatic_mask */
+ } dlssnr_amd_controls_t;
+ 
++/* The engine's backward motion vectors for this frame (nr::EngineFrame::motion): the region
++   width x height at the texture's origin, in a sampled 2+ channel format. scale_x/y turn the
++   texture's units into what NVIDIA's DLSSNR.MVecScaleX/Y would - Q2RTX's PT_DLSS_MOTION is in
++   UV, so the region's own width and height, as DLSSNR.c gives NGX. `reset` drops the history
++   (new map, camera cut). */
++typedef struct {
++    VkImage  image;
++    VkFormat format;
++    uint32_t width, height;                  /* the region: the frame's size */
++    uint32_t texture_width, texture_height;  /* the whole image */
++    float    scale_x, scale_y;
++    int      reset;
++} dlssnr_amd_motion_t;
++
+ /* The runtime and its working image for width x height and the model, (re)made when either
+    changes; the device must be idle for a remake, so this waits for it then. `root` is the folder
+    that holds dlssnr-amd/. A new image's move to GENERAL is recorded into cmd, so the caller can
+@@ -42,9 +56,11 @@ typedef struct {
+ VkImage DLSSNRAMD_Image(VkCommandBuffer cmd, const dlssnr_amd_device_t* dev, const char* root,
+                         uint32_t width, uint32_t height, int model);
+ 
+-/* Records the network into cmd, in place on DLSSNRAMD_Image's image. The caller has the image in
+-   GENERAL with its writes made visible. Returns non-zero when the network was applied. */
+-int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* controls);
++/* Records the network into cmd, in place on DLSSNRAMD_Image's image, with the temporal path fed
++   by the engine's motion vectors (nr::Runtime::record_engine). The caller has the image and the
++   motion texture in GENERAL with their writes made visible. Returns 0 when the network was not
++   applied, 1 when it was, 2 when it was and the temporal path used the previous frame's history. */
++int DLSSNRAMD_Record(VkCommandBuffer cmd, const dlssnr_amd_controls_t* controls, const dlssnr_amd_motion_t* motion);
+ 
+ /* Everything released. The device must be idle. */
+ void DLSSNRAMD_Shutdown(void);
+diff --git a/src/refresh/vkpt/main.c b/src/refresh/vkpt/main.c
+index ab602c2e..e9c2a629 100644
+--- a/src/refresh/vkpt/main.c
++++ b/src/refresh/vkpt/main.c
+@@ -7667,7 +7667,8 @@ R_RenderFrame_RTX(refdef_t *fd, int waterLevel)
+ 			{
+ 				BEGIN_PERF_MARKER(post_cmd_buf, PROFILER_DLSS5);
+ 				DLSS5ApplyAMD(post_cmd_buf, qvk.images[VKPT_IMG_TAA_OUTPUT],
+-					qvk.extent_taa_output.width, qvk.extent_taa_output.height);
++					qvk.extent_taa_output.width, qvk.extent_taa_output.height,
++					vkpt_dlss5_take_history_reset() ? qtrue : qfalse);
+ 				END_PERF_MARKER(post_cmd_buf, PROFILER_DLSS5);
+ 			}
+ #endif
+-- 
+2.56.1
+
