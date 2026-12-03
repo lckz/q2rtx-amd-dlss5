@@ -3,6 +3,7 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
 !/*.sh
 !/mh_summary.py
 !/patches/

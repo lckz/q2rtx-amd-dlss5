@@ -181,6 +181,9 @@ HEADLESS=1 ./bench.sh <tag> demo1 ...             # gamescope headless, no monit
 
 ## Credits and licences
 
+This repo's scripts, tools and patches are licensed under the [GNU General Public License v2.0](LICENSE),
+the same licence as the engine.
+
 - [mstewart248/Q2RTX-MOD](https://github.com/mstewart248/Q2RTX-MOD) (Quake II RTX Overdrive), from
   [NVIDIA/Q2RTX](https://github.com/NVIDIA/Q2RTX): GPL-2.0
 - [mauri870/DLSSNR-RDNA3](https://github.com/mauri870/DLSSNR-RDNA3) (MIT), the RDNA3/Linux port of
